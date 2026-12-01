@@ -6,11 +6,28 @@ import com.otgflashtool.app.usb.UsbBinding
 import java.io.BufferedInputStream
 import java.io.FileInputStream
 import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.min
+
+enum class DownloadModeAbSlot {
+    AUTO,
+    SLOT_A,
+    SLOT_B,
+    BOTH
+}
+
+enum class DownloadModeRebootMode {
+    REBOOT,
+    REDOWNLOAD,
+    SHUTDOWN,
+    STAY
+}
 
 data class PitEntry(
     val binaryType: Int,
@@ -24,14 +41,37 @@ data class PitEntry(
 data class DownloadModeHandshakeInfo(
     val protocolVersion: Int,
     val maxPacketSize: Int,
-    val supportsCustomPartSize: Boolean
+    val supportsCustomPartSize: Boolean,
+    val isWireless: Boolean = false
 )
 
 data class DownloadModeSlotInput(
-    val slotKey: String, // BL, AP, CP, CSC
+    val slotKey: String, // BL, AP, CP, CSC, UMS
     val uri: Uri,
     val fileName: String,
     val fileSize: Long
+)
+
+data class DownloadModeFlashOptions(
+    val rebootMode: DownloadModeRebootMode = DownloadModeRebootMode.REBOOT,
+    val verifyMd5: Boolean = true,
+    val enhancedSpeed: Boolean = true,
+    val eraseUserdata: Boolean = false,
+    val tflash: Boolean = false,
+    val repartition: Boolean = false,
+    val autoRepartitionCsc: Boolean = false,
+    val abSlot: DownloadModeAbSlot = DownloadModeAbSlot.AUTO,
+    val pitOverrideUri: Uri? = null,
+    val excludedPartitionKeys: Set<String> = emptySet()
+)
+
+data class ScannedPartitionItem(
+    val key: String,
+    val slotKey: String,
+    val memberName: String,
+    val partitionName: String,
+    val partitionId: Int,
+    val uncompressedSize: Long
 )
 
 private data class PlannedMember(
@@ -42,7 +82,9 @@ private data class PlannedMember(
     val uncompressedSize: Long,
     val isLz4: Boolean,
     val pitEntry: PitEntry
-)
+) {
+    fun uniqueKey(): String = "${slot.slotKey}:${pitEntry.partitionId}:${pitEntry.partitionName}:$memberName"
+}
 
 /**
  * Pure-Kotlin streaming LZ4 Frame decoder (magic 0x184D2204) for modern Samsung .img.lz4 / .bin.lz4 firmware.
@@ -253,63 +295,26 @@ private class BoundedInputStream(
     }
 }
 
-class DownloadModeProtocol(private val binding: UsbBinding) {
-    companion object {
-        // 4-byte wire-level Download Mode bootloader handshake magic
-        private val HANDSHAKE_MAGIC = byteArrayOf(0x4F, 0x44, 0x49, 0x4E)
-        private const val PACKET_SIZE = 1024
-        private const val CMD_SESSION = 0x64
-        private const val CMD_PIT = 0x65
-        private const val CMD_FLASH = 0x66
-        private const val CMD_END = 0x67
+interface DownloadModeTransport {
+    val isWireless: Boolean
+    val label: String
+    fun writeAll(data: ByteArray, length: Int = data.size, timeoutMs: Int = 30000)
+    fun readReply(minLen: Int = 8, timeoutMs: Int = 15000): ByteArray
+    fun drainStaleRx() {}
+    fun clearEndpointHalts() {}
+    fun resetForRetry(onLog: (String) -> Unit) {}
+    fun close() {}
+}
 
-        private const val SESSION_BEGIN = 0x00
-        private const val SESSION_TOTAL_BYTES = 0x02
-        private const val SESSION_FILE_PART_SIZE = 0x05
+class UsbDownloadModeTransport(private val binding: UsbBinding) : DownloadModeTransport {
+    override val isWireless: Boolean = false
+    override val label: String = binding.device.deviceName
 
-        private const val PIT_DUMP_REQ = 0x01
-        private const val PIT_DUMP_PART = 0x02
-        private const val PIT_DUMP_END = 0x03
-
-        private const val FLASH_START = 0x00
-        private const val FLASH_SEQ_START = 0x02
-        private const val FLASH_SEQ_END = 0x03
-
-        private const val END_SESSION = 0x00
-        private const val END_REBOOT = 0x01
-
-        private const val PIT_MAGIC = 0x12349876
-        private const val TAR_BLOCK = 512
-
-        // Android Linux USBFS MAX_USBFS_BUFFER_SIZE is 16384 bytes (16 KiB = 32 * 512B).
-        // Slicing every bulkTransfer to <=16 KiB avoids kernel -1 (EINVAL/ENOMEM) failures on Android hosts!
-        private const val ANDROID_USBFS_MAX_CHUNK = 16384
-
-        // Safe OTG file-part size (128 KiB = 8 * 16 KiB)
-        private const val OTG_FILE_PART_SIZE = 131072
-        private const val SEQUENCE_MAX_PARTS_V3 = 240 // 30 MiB per sequence (Loke v3 e.g. SM-G610F, SM-A137F)
-        private const val SEQUENCE_MAX_PARTS_V2 = 64  // 8 MiB per sequence (Loke v2 e.g. GT-N7100, GT-I9300)
-    }
-
-    private var supportsCustomPartSize = false
-    private var sessionActive = false
-    private var cachedHandshakeInfo: DownloadModeHandshakeInfo? = null
-
-    private fun buildCmd(cmd: Int, sub: Int, a1: Int = 0, a2: Int = 0, a3: Int = 0): ByteArray {
-        val buf = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putInt(cmd)
-        buf.putInt(sub)
-        buf.putInt(a1)
-        buf.putInt(a2)
-        buf.putInt(a3)
-        return buf.array()
-    }
-
-    private fun writeAll(data: ByteArray, length: Int = data.size, timeoutMs: Int = 30000) {
+    override fun writeAll(data: ByteArray, length: Int, timeoutMs: Int) {
         var sent = 0
         var retriedInitialHalt = false
         while (sent < length) {
-            val sliceLen = min(ANDROID_USBFS_MAX_CHUNK, length - sent)
+            val sliceLen = min(16384, length - sent)
             val written = binding.connection.bulkTransfer(binding.epOut, data, sent, sliceLen, timeoutMs)
             if (written <= 0) {
                 if (sent == 0 && !retriedInitialHalt) {
@@ -329,7 +334,7 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
         }
     }
 
-    private fun readReply(minLen: Int = 8, timeoutMs: Int = 15000): ByteArray {
+    override fun readReply(minLen: Int, timeoutMs: Int): ByteArray {
         val unit = maxOf(64, binding.epIn.maxPacketSize)
         val reqLen = ceil(maxOf(minLen, unit).toDouble() / unit).toInt() * unit
         val buf = ByteArray(reqLen)
@@ -343,11 +348,152 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
             if (read < 0) {
                 throw IllegalStateException("پاسخی از گوشی در Download Mode دریافت نشد (Timeout/کد: $read)")
             }
-            // read == 0 (ZLP): retry immediately
             Thread.sleep(30)
         }
         throw IllegalStateException("پاسخ خالی (0 بایت ZLP) از گوشی در Download Mode دریافت شد.")
     }
+
+    override fun drainStaleRx() = binding.drainStaleRx()
+
+    override fun clearEndpointHalts() = binding.clearEndpointHalts()
+
+    override fun resetForRetry(onLog: (String) -> Unit) {
+        binding.clearEndpointHalts()
+        binding.resetDataInterface(onLog)
+        binding.enableCdcControlFallback(onLog)
+        Thread.sleep(120)
+        binding.drainStaleRx()
+    }
+
+    override fun close() = binding.close()
+}
+
+class TcpDownloadModeTransport(
+    private val host: String,
+    private val port: Int = 13579
+) : DownloadModeTransport {
+    override val isWireless: Boolean = true
+    override val label: String = "$host:$port"
+    private var socket: Socket? = null
+
+    fun connect(timeoutMs: Int = 8000) {
+        val s = Socket()
+        s.tcpNoDelay = true
+        s.connect(InetSocketAddress(host, port), timeoutMs)
+        s.soTimeout = 30000
+        socket = s
+    }
+
+    private fun requireSocket(): Socket =
+        socket?.takeIf { it.isConnected && !it.isClosed }
+            ?: throw IllegalStateException("اتصال بی‌سیم (NetOdin $host:$port) برقرار نیست.")
+
+    override fun writeAll(data: ByteArray, length: Int, timeoutMs: Int) {
+        val s = requireSocket()
+        s.soTimeout = timeoutMs
+        val out = s.getOutputStream()
+        out.write(data, 0, length)
+        out.flush()
+    }
+
+    override fun readReply(minLen: Int, timeoutMs: Int): ByteArray {
+        val s = requireSocket()
+        s.soTimeout = timeoutMs
+        val input = s.getInputStream()
+        val buf = ByteArray(maxOf(minLen, 512))
+        var got = 0
+        while (got < minLen) {
+            val r = input.read(buf, got, buf.size - got)
+            if (r < 0) throw IllegalStateException("اتصال بی‌سیم با ساعت/دستگاه مقصد بسته شد.")
+            got += r
+            if (got >= minLen) break
+        }
+        return buf.copyOf(got)
+    }
+
+    override fun close() {
+        runCatching { socket?.close() }
+        socket = null
+    }
+}
+
+class DownloadModeProtocol(private val transport: DownloadModeTransport) {
+    constructor(binding: UsbBinding) : this(UsbDownloadModeTransport(binding))
+
+    companion object {
+        const val DEFAULT_WIRELESS_HOST = "192.168.49.1"
+        const val DEFAULT_WIRELESS_PORT = 13579
+
+        fun connectWireless(host: String = DEFAULT_WIRELESS_HOST, port: Int = DEFAULT_WIRELESS_PORT): DownloadModeProtocol {
+            val tcp = TcpDownloadModeTransport(host, port)
+            tcp.connect()
+            return DownloadModeProtocol(tcp)
+        }
+
+        // 4-byte wire-level Download Mode bootloader handshake magic
+        private val HANDSHAKE_MAGIC = byteArrayOf(0x4F, 0x44, 0x49, 0x4E)
+        private const val PACKET_SIZE = 1024
+        private const val CMD_SESSION = 0x64
+        private const val CMD_PIT = 0x65
+        private const val CMD_FLASH = 0x66
+        private const val CMD_END = 0x67
+
+        private const val SESSION_BEGIN = 0x00
+        private const val SESSION_TOTAL_BYTES = 0x02
+        private const val SESSION_FILE_PART_SIZE = 0x05
+        private const val SESSION_ERASE_USERDATA = 0x07
+        private const val SESSION_ENABLE_TFLASH = 0x08
+
+        private const val PIT_FLASH_REQ = 0x00
+        private const val PIT_DUMP_REQ = 0x01
+        private const val PIT_PART = 0x02
+        private const val PIT_END = 0x03
+
+        private const val FLASH_START = 0x00
+        private const val FLASH_SEQ_START = 0x02
+        private const val FLASH_SEQ_END = 0x03
+
+        private const val END_SESSION = 0x00
+        private const val END_REBOOT = 0x01
+        private const val END_REBOOT_ODIN = 0x02
+        private const val END_SHUTDOWN = 0x03
+
+        private const val PIT_MAGIC = 0x12349876
+        private const val TAR_BLOCK = 512
+
+        // Safe OTG file-part size (128 KiB = 8 * 16 KiB) vs Enhanced Speed Mode (1 MiB on Loke v3+)
+        private const val OTG_FILE_PART_SIZE_STANDARD = 131072
+        private const val OTG_FILE_PART_SIZE_ENHANCED = 1048576
+        private const val SEQUENCE_MAX_PARTS_V3_ENHANCED = 30 // 30 MiB per sequence (1 MiB * 30)
+        private const val SEQUENCE_MAX_PARTS_V3 = 240         // 30 MiB per sequence (128 KiB * 240)
+        private const val SEQUENCE_MAX_PARTS_V2 = 64          // 8 MiB per sequence (128 KiB * 64)
+    }
+
+    private var supportsCustomPartSize = false
+    private var activeFilePartSize = OTG_FILE_PART_SIZE_STANDARD
+    private var sessionActive = false
+    private var cachedHandshakeInfo: DownloadModeHandshakeInfo? = null
+
+    val isWireless: Boolean get() = transport.isWireless
+    val transportLabel: String get() = transport.label
+
+    fun closeTransport() = transport.close()
+
+    private fun buildCmd(cmd: Int, sub: Int, a1: Int = 0, a2: Int = 0, a3: Int = 0): ByteArray {
+        val buf = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(cmd)
+        buf.putInt(sub)
+        buf.putInt(a1)
+        buf.putInt(a2)
+        buf.putInt(a3)
+        return buf.array()
+    }
+
+    private fun writeAll(data: ByteArray, length: Int = data.size, timeoutMs: Int = 30000) =
+        transport.writeAll(data, length, timeoutMs)
+
+    private fun readReply(minLen: Int = 8, timeoutMs: Int = 15000): ByteArray =
+        transport.readReply(minLen, timeoutMs)
 
     private fun tryBeginSession(): ByteArray? {
         return runCatching {
@@ -357,23 +503,19 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
     }
 
     /**
-     * Heimdall-accurate session handshake supporting both Loke v2 (GT-N7100, SM-A510FD v2)
-     * and Loke v3/v4 (SM-G610F, SM-A137F, modern devices):
-     * 1) Wire Handshake -> LOKE (drain stale RX first)
-     * 2) If target timed out on LOKE (e.g. already past LOKE from an earlier session), clear halts & probe SESSION_BEGIN BEFORE touching CDC DTR/RTS
-     * 3) If still unresponsive, reset data interface, safely attempt claimed CDC-ACM fallback, and retry LOKE -> SESSION_BEGIN
+     * Heimdall-accurate session handshake supporting USB OTG (Loke v2/v3/v4) and Wireless NetOdin (TCP 13579).
      */
-    fun handshake(onLog: (String) -> Unit): DownloadModeHandshakeInfo {
+    fun handshake(onLog: (String) -> Unit, enhancedSpeed: Boolean = true): DownloadModeHandshakeInfo {
         var lokeOk = false
         var lastReply = ""
         var cachedSessionRep: ByteArray? = null
 
-        binding.drainStaleRx()
+        transport.drainStaleRx()
 
-        onLog("ارسال بسته Handshake (تلاش 1 از ۲)...")
+        onLog("ارسال بسته Handshake به ${transport.label} (تلاش 1 از ۲)...")
         try {
-            writeAll(HANDSHAKE_MAGIC, timeoutMs = 2200)
-            val rep = readReply(4, timeoutMs = 2200)
+            writeAll(HANDSHAKE_MAGIC, timeoutMs = 2500)
+            val rep = readReply(4, timeoutMs = 2500)
             lastReply = String(rep, Charsets.US_ASCII).trim('\u0000', ' ', '\r', '\n')
             if (lastReply.startsWith("LOKE")) {
                 lokeOk = true
@@ -384,9 +526,9 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
 
         // Before altering CDC control lines (which can stall Exynos S-Boot), check if target is already in an active session
         if (!lokeOk) {
-            onLog("بررسی نشست فعال قبلی با SESSION_BEGIN پیش از بازنشانی CDC...")
-            binding.clearEndpointHalts()
-            binding.drainStaleRx()
+            onLog("بررسی نشست فعال قبلی با SESSION_BEGIN پیش از بازنشانی ارتباط...")
+            transport.clearEndpointHalts()
+            transport.drainStaleRx()
             val probeRep = tryBeginSession()
             if (probeRep != null && probeRep.size >= 8) {
                 val probeCmd = ByteBuffer.wrap(probeRep).order(ByteOrder.LITTLE_ENDIAN).getInt(0)
@@ -397,13 +539,9 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
             }
         }
 
-        if (!lokeOk && cachedSessionRep == null) {
+        if (!lokeOk && cachedSessionRep == null && !transport.isWireless) {
             onLog("بازنشانی اینترفیس داده و بررسی CDC-ACM برای تلاش دوم...")
-            binding.clearEndpointHalts()
-            binding.resetDataInterface(onLog)
-            binding.enableCdcControlFallback(onLog)
-            Thread.sleep(120)
-            binding.drainStaleRx()
+            transport.resetForRetry(onLog)
 
             onLog("ارسال بسته Handshake (تلاش 2 از ۲)...")
             try {
@@ -447,36 +585,57 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
             else -> 3
         }
         supportsCustomPartSize = protoVer >= 3
+        activeFilePartSize = OTG_FILE_PART_SIZE_STANDARD
         onLog("نسخه پروتکل بوت‌لودر: v$protoVer.0 (کد خام: 0x%08X)".format(sessionResult))
 
         if (supportsCustomPartSize) {
-            onLog("تنظیم اندازه بسته انتقال روی 128KB (پروتکل v$protoVer)...")
+            val desiredPartSize = if (enhancedSpeed) OTG_FILE_PART_SIZE_ENHANCED else OTG_FILE_PART_SIZE_STANDARD
+            onLog("تنظیم اندازه بسته انتقال روی ${desiredPartSize / 1024}KB (پروتکل v$protoVer)...")
             runCatching {
-                writeAll(buildCmd(CMD_SESSION, SESSION_FILE_PART_SIZE, OTG_FILE_PART_SIZE), timeoutMs = 4000)
+                writeAll(buildCmd(CMD_SESSION, SESSION_FILE_PART_SIZE, desiredPartSize), timeoutMs = 4000)
                 val partRep = ByteBuffer.wrap(readReply(8, timeoutMs = 4000)).order(ByteOrder.LITTLE_ENDIAN)
                 val partRes = partRep.getInt(4)
-                if (partRes != 0) {
+                if (partRes == 0) {
+                    activeFilePartSize = desiredPartSize
+                } else if (enhancedSpeed) {
+                    onLog("بوت‌لودر بسته 1MB را نپذیرفت (کد $partRes) — بازگشت امن به 128KB...")
+                    writeAll(buildCmd(CMD_SESSION, SESSION_FILE_PART_SIZE, OTG_FILE_PART_SIZE_STANDARD), timeoutMs = 4000)
+                    runCatching { readReply(8, timeoutMs = 4000) }
+                    activeFilePartSize = OTG_FILE_PART_SIZE_STANDARD
+                } else {
                     onLog("هشدار کد پاسخ FilePartSize: $partRes (ادامه با 128KB)")
+                    activeFilePartSize = OTG_FILE_PART_SIZE_STANDARD
                 }
             }.onFailure { err ->
                 onLog("دستگاه پاسخ FilePartSize نداد (${err.message}) — ادامه در حالت سازگار 128KB")
                 supportsCustomPartSize = false
+                activeFilePartSize = OTG_FILE_PART_SIZE_STANDARD
             }
         }
 
-        onLog("نشست Download Mode v$protoVer.0 آماده است (بسته: 128KB · USBFS: 16KB).")
-        val info = DownloadModeHandshakeInfo(protoVer, OTG_FILE_PART_SIZE, supportsCustomPartSize)
+        val modeLabel = if (transport.isWireless) "Wi-Fi TCP" else "USBFS: 16KB"
+        onLog("نشست Download Mode v$protoVer.0 آماده است (بسته: ${activeFilePartSize / 1024}KB · $modeLabel).")
+        val info = DownloadModeHandshakeInfo(protoVer, activeFilePartSize, supportsCustomPartSize, transport.isWireless)
         sessionActive = true
         cachedHandshakeInfo = info
         return info
     }
 
-    fun ensureHandshake(onLog: (String) -> Unit): DownloadModeHandshakeInfo {
+    fun ensureHandshake(onLog: (String) -> Unit, enhancedSpeed: Boolean = true): DownloadModeHandshakeInfo {
         val cached = cachedHandshakeInfo
         if (sessionActive && cached != null) {
-            return cached
+            val wantPartSize = if (enhancedSpeed && cached.supportsCustomPartSize) {
+                OTG_FILE_PART_SIZE_ENHANCED
+            } else {
+                OTG_FILE_PART_SIZE_STANDARD
+            }
+            if (!cached.supportsCustomPartSize || cached.maxPacketSize == wantPartSize) {
+                return cached
+            }
+            onLog("تغییر حالت سرعت بسته به ${wantPartSize / 1024}KB و همگام‌سازی مجدد نشست...")
+            endSessionOnly(onLog)
         }
-        return handshake(onLog)
+        return handshake(onLog, enhancedSpeed)
     }
 
     fun endSessionOnly(onLog: (String) -> Unit) {
@@ -490,6 +649,29 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
         } finally {
             sessionActive = false
         }
+    }
+
+    private fun sendEndAction(subCmd: Int, description: String, onLog: (String) -> Unit) {
+        ensureHandshake(onLog, enhancedSpeed = false)
+        onLog(description)
+        writeAll(buildCmd(CMD_END, END_SESSION), timeoutMs = 5000)
+        runCatching { readReply(8, timeoutMs = 5000) }
+        sessionActive = false
+        writeAll(buildCmd(CMD_END, subCmd), timeoutMs = 5000)
+        runCatching { readReply(8, timeoutMs = 8000) }
+        onLog("فرمان با موفقیت ارسال شد.")
+    }
+
+    fun rebootDevice(onLog: (String) -> Unit) {
+        sendEndAction(END_REBOOT, "ارسال دستور ریبوت از Download Mode به سیستم (Reboot to System)...", onLog)
+    }
+
+    fun rebootToDownloadMode(onLog: (String) -> Unit) {
+        sendEndAction(END_REBOOT_ODIN, "ارسال دستور ریبوت مجدد به Download Mode (Redownload)...", onLog)
+    }
+
+    fun shutdownDevice(onLog: (String) -> Unit) {
+        sendEndAction(END_SHUTDOWN, "ارسال دستور خاموش کردن کامل دستگاه مقصد (Shutdown)...", onLog)
     }
 
     fun dumpPit(onLog: (String) -> Unit): List<PitEntry> {
@@ -507,19 +689,49 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
         val totalParts = ceil(pitSize.toDouble() / partSize).toInt()
 
         for (i in 0 until totalParts) {
-            writeAll(buildCmd(CMD_PIT, PIT_DUMP_PART, i))
+            writeAll(buildCmd(CMD_PIT, PIT_PART, i))
             val remain = pitSize - i * partSize
             val chunk = readReply(min(partSize, remain))
             val copyLen = min(chunk.size, remain)
             System.arraycopy(chunk, 0, pitBytes, i * partSize, copyLen)
         }
 
-        writeAll(buildCmd(CMD_PIT, PIT_DUMP_END))
+        writeAll(buildCmd(CMD_PIT, PIT_END))
         readReply(8)
 
         val entries = parsePit(pitBytes)
         onLog("جدول PIT خوانده شد (${entries.size} پارتیشن).")
         return entries
+    }
+
+    private fun flashPitBytes(pitBytes: ByteArray, onLog: (String) -> Unit): List<PitEntry> {
+        val parsed = parsePit(pitBytes)
+        onLog("ارسال جدول PIT جدید (${pitBytes.size} بایت · ${parsed.size} پارتیشن) برای Re-Partition...")
+        writeAll(buildCmd(CMD_PIT, PIT_FLASH_REQ, pitBytes.size), timeoutMs = 10000)
+        val reqRep = ByteBuffer.wrap(readReply(8, timeoutMs = 15000)).order(ByteOrder.LITTLE_ENDIAN)
+        if (reqRep.getInt(0) != CMD_PIT) {
+            throw IllegalStateException("بوت‌لودر درخواست Re-Partition PIT را نپذیرفت.")
+        }
+
+        val partSize = 500
+        val totalParts = ceil(pitBytes.size.toDouble() / partSize).toInt()
+        for (i in 0 until totalParts) {
+            val offset = i * partSize
+            val chunkLen = min(partSize, pitBytes.size - offset)
+            val pkt = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(CMD_PIT)
+                putInt(PIT_PART)
+                putInt(i)
+                put(pitBytes, offset, chunkLen)
+            }.array()
+            writeAll(pkt, PACKET_SIZE, timeoutMs = 10000)
+            readReply(8, timeoutMs = 15000)
+        }
+
+        writeAll(buildCmd(CMD_PIT, PIT_END, pitBytes.size), timeoutMs = 15000)
+        readReply(8, timeoutMs = 30000)
+        onLog("جدول PIT جدید با موفقیت اعمال شد (${parsed.size} پارتیشن).")
+        return parsed
     }
 
     private fun parsePit(bytes: ByteArray): List<PitEntry> {
@@ -562,6 +774,163 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
     }
 
     /**
+     * Tolerant TAR size parser supporting standard octal, space/null-padded octal,
+     * and GNU/POSIX base-256 sizes (for large partitions or Magisk-patched tar archives).
+     */
+    private fun parseTarSize(header: ByteArray, offset: Int = 124, length: Int = 12): Long {
+        if (offset + length > header.size) return 0L
+        val first = header[offset].toInt() and 0xFF
+        if ((first and 0x80) != 0) {
+            // GNU / POSIX base-256 big-endian integer (negative sign bit if 0x40 is set; sizes are non-negative)
+            var value = (first and 0x7F).toLong()
+            for (i in 1 until length) {
+                value = (value shl 8) or (header[offset + i].toInt() and 0xFF).toLong()
+            }
+            return value.coerceAtLeast(0L)
+        }
+        val sb = StringBuilder(length)
+        var started = false
+        for (i in 0 until length) {
+            val c = header[offset + i].toInt() and 0xFF
+            if (c == 0) {
+                if (started) break else continue
+            }
+            val ch = c.toChar()
+            if (ch == ' ') {
+                if (started) break else continue
+            }
+            if (ch in '0'..'7') {
+                started = true
+                sb.append(ch)
+            } else if (started) {
+                break
+            }
+        }
+        return if (sb.isEmpty()) 0L else (sb.toString().toLongOrNull(8) ?: 0L)
+    }
+
+    private fun extractPitBytesFromSlots(resolver: ContentResolver, slots: List<DownloadModeSlotInput>): ByteArray? {
+        // Prefer non-HOME regular CSC first (standard Samsung firmware places *.pit inside CSC_*.tar.md5)
+        val ordered = slots.sortedBy {
+            val lower = it.fileName.lowercase()
+            when {
+                it.slotKey == "CSC" && !lower.startsWith("home_csc") -> 0
+                it.slotKey == "CSC" -> 1
+                else -> 2
+            }
+        }
+        for (slot in ordered) {
+            val lower = slot.fileName.lowercase()
+            if (lower.endsWith(".pit")) {
+                return resolver.openInputStream(slot.uri)?.use { it.readBytes() }
+            }
+            if (!(lower.endsWith(".tar") || lower.endsWith(".tar.md5"))) continue
+            val pfd = runCatching { resolver.openFileDescriptor(slot.uri, "r") }.getOrNull() ?: continue
+            pfd.use { fd ->
+                FileInputStream(fd.fileDescriptor).use { fis ->
+                    val ch = fis.channel
+                    val fileLen = ch.size()
+                    val headerBuf = ByteBuffer.allocate(TAR_BLOCK)
+                    var offset = 0L
+                    while (offset + TAR_BLOCK <= fileLen) {
+                        ch.position(offset)
+                        headerBuf.clear()
+                        var read = 0
+                        while (read < TAR_BLOCK) {
+                            val r = ch.read(headerBuf)
+                            if (r <= 0) break
+                            read += r
+                        }
+                        if (read < TAR_BLOCK) break
+                        val header = headerBuf.array()
+                        if (header.all { it.toInt() == 0 }) break
+                        val memberName = readCString(header, 0, 100).removePrefix("./")
+                        val memberSize = parseTarSize(header, 124, 12)
+                        val typeFlag = header[156].toInt() and 0xFF
+                        val dataStart = offset + TAR_BLOCK
+                        val nextOffset = dataStart + memberSize + tarPadding(memberSize)
+                        if (memberName.isEmpty()) break
+                        if (memberSize in 29L..(1024L * 1024L) &&
+                            (typeFlag == 0 || typeFlag == '0'.code) &&
+                            memberName.lowercase().endsWith(".pit")
+                        ) {
+                            val pitBuf = ByteArray(memberSize.toInt())
+                            ch.position(dataStart)
+                            val bb = ByteBuffer.wrap(pitBuf)
+                            while (bb.hasRemaining()) {
+                                val r = ch.read(bb)
+                                if (r <= 0) break
+                            }
+                            return pitBuf
+                        }
+                        if (nextOffset <= offset) break
+                        offset = nextOffset
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Verifies trailing Samsung Odin .tar.md5 checksum line (<32-hex>  <name>.tar\n).
+     * Scans only the last 512 bytes for the signature trailer, then computes streaming MD5 over [0 .. sigOffset).
+     */
+    private fun verifyTarMd5IfPresent(
+        resolver: ContentResolver,
+        slot: DownloadModeSlotInput,
+        onLog: (String) -> Unit
+    ) {
+        if (!slot.fileName.lowercase().endsWith(".tar.md5")) return
+        val pfd = runCatching { resolver.openFileDescriptor(slot.uri, "r") }.getOrNull() ?: return
+        pfd.use { fd ->
+            FileInputStream(fd.fileDescriptor).use { fis ->
+                val ch = fis.channel
+                val fileLen = ch.size()
+                if (fileLen <= 1024L) return
+
+                val tailSize = min(512L, fileLen).toInt()
+                val tailStart = fileLen - tailSize
+                val tailBuf = ByteBuffer.allocate(tailSize)
+                ch.position(tailStart)
+                while (tailBuf.hasRemaining()) {
+                    if (ch.read(tailBuf) <= 0) break
+                }
+                val tailBytes = tailBuf.array()
+                val tailText = String(tailBytes, Charsets.US_ASCII)
+                val regex = Regex("([0-9a-fA-F]{32})  [^\\r\\n\\u0000]+")
+                val match = regex.findAll(tailText).lastOrNull()
+                if (match == null) {
+                    onLog("[${slot.slotKey}] هشدار: خط امضای MD5 در انتهای ${slot.fileName} یافت نشد.")
+                    return
+                }
+                val expectedHex = match.groupValues[1].lowercase(Locale.US)
+                val dataLimit = tailStart + match.range.first.toLong()
+                onLog("[${slot.slotKey}] در حال بررسی صحت MD5 فایل ${slot.fileName} (${"%.1f".format(Locale.US, dataLimit / (1024.0 * 1024.0))} MB)...")
+
+                ch.position(0L)
+                val md = MessageDigest.getInstance("MD5")
+                val buf = ByteArray(256 * 1024)
+                var remaining = dataLimit
+                while (remaining > 0L) {
+                    val want = min(buf.size.toLong(), remaining).toInt()
+                    val r = fis.read(buf, 0, want)
+                    if (r <= 0) break
+                    md.update(buf, 0, r)
+                    remaining -= r
+                }
+                val actualHex = md.digest().joinToString("") { "%02x".format(Locale.US, it) }
+                if (actualHex != expectedHex) {
+                    throw IllegalStateException(
+                        "[${slot.slotKey}] خطای صحت فایل (MD5 نامعتبر برای ${slot.fileName})!\nانتظار: $expectedHex\nمحاسبه‌شده: $actualHex"
+                    )
+                }
+                onLog("[${slot.slotKey}] تایید MD5 موفق: $actualHex ✅")
+            }
+        }
+    }
+
+    /**
      * Ultra-fast O(1) seek TAR header scanner using ParcelFileDescriptor + FileChannel.position().
      * Scans a 5 GB AP.tar.md5 in ~15 milliseconds instead of reading 5 GB sequentially!
      */
@@ -569,6 +938,7 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
         resolver: ContentResolver,
         slots: List<DownloadModeSlotInput>,
         pit: List<PitEntry>,
+        abSlot: DownloadModeAbSlot,
         onLog: (String) -> Unit
     ): List<PlannedMember> {
         val planned = mutableListOf<PlannedMember>()
@@ -599,16 +969,16 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
                                 if (header.all { it.toInt() == 0 }) break
 
                                 val memberName = readCString(header, 0, 100).removePrefix("./")
-                                val sizeOct = readCString(header, 124, 12)
-                                val memberSize = sizeOct.toLongOrNull(8) ?: 0L
+                                val memberSize = parseTarSize(header, 124, 12)
                                 val typeFlag = header[156].toInt() and 0xFF
                                 val dataStart = offset + TAR_BLOCK
                                 val nextOffset = dataStart + memberSize + tarPadding(memberSize)
 
                                 if (memberName.isEmpty()) break
+                                if (nextOffset <= offset) break
                                 if (memberSize > 0L && (typeFlag == 0 || typeFlag == '0'.code)) {
-                                    val pitMatch = matchPit(memberName, pit)
-                                    if (pitMatch == null) {
+                                    val pitMatches = matchPitList(memberName, pit, abSlot)
+                                    if (pitMatches.isEmpty()) {
                                         onLog("[${slot.slotKey}] رد فایل غیرپارتیشنی: $memberName")
                                     } else {
                                         val isLz4 = memberName.lowercase().endsWith(".lz4")
@@ -627,25 +997,29 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
                                             }
                                         }
                                         if (valid) {
-                                            planned.add(
-                                                PlannedMember(
-                                                    slot = slot,
-                                                    memberName = memberName,
-                                                    dataOffset = dataStart,
-                                                    tarDataSize = memberSize,
-                                                    uncompressedSize = uncompSize,
-                                                    isLz4 = isLz4,
-                                                    pitEntry = pitMatch
+                                            pitMatches.forEach { pitMatch ->
+                                                planned.add(
+                                                    PlannedMember(
+                                                        slot = slot,
+                                                        memberName = memberName,
+                                                        dataOffset = dataStart,
+                                                        tarDataSize = memberSize,
+                                                        uncompressedSize = uncompSize,
+                                                        isLz4 = isLz4,
+                                                        pitEntry = pitMatch
+                                                    )
                                                 )
-                                            )
+                                            }
                                         }
                                     }
                                 }
                                 offset = nextOffset
                             }
                         } else {
-                            val pitMatch = matchPit(slot.fileName, pit)
-                                ?: throw IllegalStateException("فایل ${slot.fileName} با هیچ پارتیشنی در PIT گوشی مطابقت نداشت.")
+                            val pitMatches = matchPitList(slot.fileName, pit, abSlot)
+                            if (pitMatches.isEmpty()) {
+                                throw IllegalStateException("فایل ${slot.fileName} با هیچ پارتیشنی در PIT گوشی مطابقت نداشت.")
+                            }
                             val isLz4 = lower.endsWith(".lz4")
                             val uncompSize = if (isLz4) {
                                 val lz4Buf = ByteBuffer.allocate(15)
@@ -656,17 +1030,19 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
                             } else {
                                 fileLen
                             }
-                            planned.add(
-                                PlannedMember(
-                                    slot = slot,
-                                    memberName = slot.fileName,
-                                    dataOffset = 0L,
-                                    tarDataSize = fileLen,
-                                    uncompressedSize = uncompSize,
-                                    isLz4 = isLz4,
-                                    pitEntry = pitMatch
+                            pitMatches.forEach { pitMatch ->
+                                planned.add(
+                                    PlannedMember(
+                                        slot = slot,
+                                        memberName = slot.fileName,
+                                        dataOffset = 0L,
+                                        tarDataSize = fileLen,
+                                        uncompressedSize = uncompSize,
+                                        isLz4 = isLz4,
+                                        pitEntry = pitMatch
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -681,16 +1057,15 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
                             val read = readFully(input, header, TAR_BLOCK)
                             if (read < TAR_BLOCK || header.all { it.toInt() == 0 }) break
                             val memberName = readCString(header, 0, 100).removePrefix("./")
-                            val sizeOct = readCString(header, 124, 12)
-                            val memberSize = sizeOct.toLongOrNull(8) ?: 0L
+                            val memberSize = parseTarSize(header, 124, 12)
                             val typeFlag = header[156].toInt() and 0xFF
                             val dataStart = offset + TAR_BLOCK
                             val pad = tarPadding(memberSize)
                             if (memberName.isEmpty()) break
 
                             if (memberSize > 0L && (typeFlag == 0 || typeFlag == '0'.code)) {
-                                val pitMatch = matchPit(memberName, pit)
-                                if (pitMatch != null) {
+                                val pitMatches = matchPitList(memberName, pit, abSlot)
+                                if (pitMatches.isNotEmpty()) {
                                     val isLz4 = memberName.lowercase().endsWith(".lz4")
                                     var uncompSize = memberSize
                                     var valid = true
@@ -709,9 +1084,11 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
                                         skipExact(input, memberSize)
                                     }
                                     if (valid) {
-                                        planned.add(
-                                            PlannedMember(slot, memberName, dataStart, memberSize, uncompSize, isLz4, pitMatch)
-                                        )
+                                        pitMatches.forEach { pitMatch ->
+                                            planned.add(
+                                                PlannedMember(slot, memberName, dataStart, memberSize, uncompSize, isLz4, pitMatch)
+                                            )
+                                        }
                                     }
                                 } else {
                                     skipExact(input, memberSize)
@@ -723,11 +1100,15 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
                             offset = dataStart + memberSize + pad
                         }
                     } else {
-                        val pitMatch = matchPit(slot.fileName, pit)
-                            ?: throw IllegalStateException("فایل ${slot.fileName} با PIT گوشی مطابقت نداشت.")
-                        planned.add(
-                            PlannedMember(slot, slot.fileName, 0L, slot.fileSize, slot.fileSize, false, pitMatch)
-                        )
+                        val pitMatches = matchPitList(slot.fileName, pit, abSlot)
+                        if (pitMatches.isEmpty()) {
+                            throw IllegalStateException("فایل ${slot.fileName} با PIT گوشی مطابقت نداشت.")
+                        }
+                        pitMatches.forEach { pitMatch ->
+                            planned.add(
+                                PlannedMember(slot, slot.fileName, 0L, slot.fileSize, slot.fileSize, false, pitMatch)
+                            )
+                        }
                     }
                 } ?: throw IllegalStateException("امکان خواندن فایل ${slot.fileName} وجود ندارد.")
             }
@@ -735,32 +1116,100 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
         return planned
     }
 
+    fun previewPartitions(
+        resolver: ContentResolver,
+        slots: List<DownloadModeSlotInput>,
+        pit: List<PitEntry>,
+        abSlot: DownloadModeAbSlot,
+        onLog: (String) -> Unit
+    ): List<ScannedPartitionItem> {
+        if (slots.isEmpty() || pit.isEmpty()) return emptyList()
+        return scanSlots(resolver, slots, pit, abSlot, onLog).map { item ->
+            ScannedPartitionItem(
+                key = item.uniqueKey(),
+                slotKey = item.slot.slotKey,
+                memberName = item.memberName,
+                partitionName = item.pitEntry.partitionName,
+                partitionId = item.pitEntry.partitionId,
+                uncompressedSize = item.uncompressedSize
+            )
+        }
+    }
+
     /**
      * Flashes 1 to 4 Download Mode firmware slots (BL, AP, CP, CSC) sequentially in a single session.
-     * - O(1) instant FileChannel seek scanning (no USB idle timeout on large 3-5 GB AP files)
-     * - 16 KiB Android USBFS bulkTransfer slicing (fixes Bulk OUT -1 on Android hosts!)
-     * - Exact Heimdall padded file parts + padded FLASH_SEQ_START + PIT binaryType/deviceType + 120s commit timeout
+     * - Optional .tar.md5 checksum integrity check
+     * - Optional TFlash (SD card mode, 0x64/0x08) & Erase Userdata (0x64/0x07)
+     * - Optional PIT Re-Partition (custom .pit or extracted from CSC)
+     * - Real A/B partition slot matching & per-partition toggle filtering
+     * - O(1) instant FileChannel seek scanning + 16 KiB Android USBFS bulkTransfer slicing
      */
     fun flashSlots(
         resolver: ContentResolver,
         slots: List<DownloadModeSlotInput>,
         pit: List<PitEntry>,
-        autoReboot: Boolean,
+        options: DownloadModeFlashOptions,
         onLog: (String) -> Unit,
         onProgress: (sent: Long, total: Long, label: String) -> Unit
     ) {
         if (slots.isEmpty()) {
-            throw IllegalStateException("هیچ فایلی در اسلات‌های BL / AP / CP / CSC انتخاب نشده است.")
+            throw IllegalStateException("هیچ فایلی در اسلات‌های BL / AP / CP / CSC / UMS انتخاب نشده است.")
         }
-        ensureHandshake(onLog)
-        if (pit.isEmpty()) {
+
+        if (options.verifyMd5) {
+            onLog("بررسی صحت فایل‌های .tar.md5 پیش از شروع فلش...")
+            slots.forEach { verifyTarMd5IfPresent(resolver, it, onLog) }
+        }
+
+        ensureHandshake(onLog, enhancedSpeed = options.enhancedSpeed)
+
+        if (options.tflash) {
+            onLog("فعال‌سازی حالت TFlash (فلش روی کارت حافظه SD گوشی مقصد)...")
+            writeAll(buildCmd(CMD_SESSION, SESSION_ENABLE_TFLASH, 1), timeoutMs = 6000)
+            runCatching { readReply(8, timeoutMs = 8000) }
+                .onFailure { onLog("هشدار TFlash: ${it.message}") }
+        }
+
+        if (options.eraseUserdata) {
+            onLog("ارسال دستور پاک‌سازی/بازسازی Userdata (Erase Userdata)...")
+            writeAll(buildCmd(CMD_SESSION, SESSION_ERASE_USERDATA, 1), timeoutMs = 10000)
+            runCatching { readReply(8, timeoutMs = 15000) }
+                .onFailure { onLog("هشدار Erase Userdata: ${it.message}") }
+        }
+
+        var activePit = pit
+        val customPitUri = options.pitOverrideUri
+        val regularCscSlots = slots.filter {
+            it.slotKey == "CSC" && !it.fileName.lowercase().startsWith("home_csc")
+        }
+        if (options.repartition || customPitUri != null) {
+            val pitBytes = if (customPitUri != null) {
+                resolver.openInputStream(customPitUri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("امکان خواندن فایل PIT انتخاب‌شده وجود ندارد.")
+            } else {
+                extractPitBytesFromSlots(resolver, slots)
+                    ?: throw IllegalStateException("فایل .pit داخل پکیج CSC پیدا نشد؛ لطفاً فایل .pit را دستی انتخاب کنید.")
+            }
+            activePit = flashPitBytes(pitBytes, onLog)
+        } else if (options.autoRepartitionCsc && regularCscSlots.isNotEmpty()) {
+            val autoPit = extractPitBytesFromSlots(resolver, regularCscSlots)
+            if (autoPit != null) {
+                onLog("تشخیص خودکار فایل PIT داخل CSC عادی (${regularCscSlots.first().fileName}) — اجرای Re-Partition...")
+                activePit = flashPitBytes(autoPit, onLog)
+            } else {
+                onLog("فایل .pit داخل CSC پیدا نشد — ادامه فلش بدون Re-Partition.")
+            }
+        }
+
+        if (activePit.isEmpty()) {
             throw IllegalStateException("جدول PIT گوشی خوانده نشده است. ابتدا PIT را بخوانید یا دوباره متصل شوید.")
         }
 
-        onLog("اسکن سریع پارتیشن‌های ${slots.size} فایل با جدول PIT گوشی...")
-        val plan = scanSlots(resolver, slots, pit, onLog)
+        onLog("اسکن سریع پارتیشن‌های ${slots.size} فایل با جدول PIT گوشی (حالت A/B: ${options.abSlot.name})...")
+        val allPlanned = scanSlots(resolver, slots, activePit, options.abSlot, onLog)
+        val plan = allPlanned.filterNot { options.excludedPartitionKeys.contains(it.uniqueKey()) }
         if (plan.isEmpty()) {
-            throw IllegalStateException("هیچ پارتیشن منطبقی با PIT گوشی در فایل‌های انتخاب‌شده پیدا نشد.")
+            throw IllegalStateException("هیچ پارتیشن فعالی برای فلش باقی نمانده است.")
         }
 
         val totalUncompressedBytes = plan.sumOf { it.uncompressedSize }
@@ -828,16 +1277,31 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
             onLog("پارتیشن $label با موفقیت نوشته و تایید شد.")
         }
 
-        // Exact Heimdall two-step EndSession (0x67, 0x00) + Optional Reboot (0x67, 0x01)
+        // Exact Heimdall/Brokkr EndSession (0x67, 0x00) + Selected Post-Flash Power Action
         onLog("ارسال دستور پایان نشست Download Mode (EndSession)...")
         writeAll(buildCmd(CMD_END, END_SESSION))
         readReply(8, timeoutMs = 15000)
         sessionActive = false
 
-        if (autoReboot) {
-            onLog("ارسال فرمان راه‌اندازی مجدد گوشی (Auto Reboot)...")
-            writeAll(buildCmd(CMD_END, END_REBOOT))
-            runCatching { readReply(8, timeoutMs = 10000) }
+        when (options.rebootMode) {
+            DownloadModeRebootMode.REBOOT -> {
+                onLog("ارسال فرمان راه‌اندازی مجدد به سیستم (Reboot)...")
+                writeAll(buildCmd(CMD_END, END_REBOOT))
+                runCatching { readReply(8, timeoutMs = 10000) }
+            }
+            DownloadModeRebootMode.REDOWNLOAD -> {
+                onLog("ارسال فرمان ریبوت مجدد به Download Mode (Redownload)...")
+                writeAll(buildCmd(CMD_END, END_REBOOT_ODIN))
+                runCatching { readReply(8, timeoutMs = 10000) }
+            }
+            DownloadModeRebootMode.SHUTDOWN -> {
+                onLog("ارسال فرمان خاموش کردن دستگاه (Shutdown)...")
+                writeAll(buildCmd(CMD_END, END_SHUTDOWN))
+                runCatching { readReply(8, timeoutMs = 10000) }
+            }
+            DownloadModeRebootMode.STAY -> {
+                onLog("دستگاه در حالت Download Mode باقی ماند (بدون ریبوت).")
+            }
         }
         onLog("PASS! عملیات فلش با موفقیت کامل شد.")
     }
@@ -853,8 +1317,12 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
         writeAll(buildCmd(CMD_FLASH, FLASH_START))
         readReply(8, timeoutMs = 15000)
 
-        val partSize = OTG_FILE_PART_SIZE
-        val maxParts = if (supportsCustomPartSize) SEQUENCE_MAX_PARTS_V3 else SEQUENCE_MAX_PARTS_V2
+        val partSize = activeFilePartSize
+        val maxParts = when {
+            !supportsCustomPartSize -> SEQUENCE_MAX_PARTS_V2
+            partSize >= OTG_FILE_PART_SIZE_ENHANCED -> SEQUENCE_MAX_PARTS_V3_ENHANCED
+            else -> SEQUENCE_MAX_PARTS_V3
+        }
         val maxSeqBytes = maxParts.toLong() * partSize.toLong()
         var remaining = exactByteSize
         val partBuf = ByteArray(partSize)
@@ -894,8 +1362,8 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
                         }
                     } catch (e: Exception) {
                         if (attempt == 3) throw e
-                        binding.clearEndpointHalts()
-                        onLog("پاک‌سازی خطای USB و تلاش مجدد بسته #$partIndex...")
+                        transport.clearEndpointHalts()
+                        onLog("پاک‌سازی خطای ارتباط و تلاش مجدد بسته #$partIndex...")
                         Thread.sleep(200)
                     }
                 }
@@ -930,24 +1398,46 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
         }
     }
 
-    private fun matchPit(fileName: String, pit: List<PitEntry>): PitEntry? {
+    private fun matchPitList(
+        fileName: String,
+        pit: List<PitEntry>,
+        abSlot: DownloadModeAbSlot
+    ): List<PitEntry> {
         val clean = fileName.substringAfterLast('/').lowercase()
         if (clean.isEmpty() || clean.endsWith(".pit") || fileName.contains("meta-data/", ignoreCase = true)) {
-            return null
+            return emptyList()
         }
         val noLz4 = clean.removeSuffix(".lz4")
         val stem = noLz4.substringBeforeLast('.')
 
-        pit.firstOrNull {
+        // 1. Exact flashFilename matches (supports multiple A/B entries sharing flashFilename if BOTH selected)
+        val exactFlashMatches = pit.filter {
             val pf = it.flashFilename.lowercase()
             pf.isNotEmpty() && (pf == clean || pf == noLz4)
-        }?.let { return it }
+        }
+        if (exactFlashMatches.isNotEmpty()) {
+            return filterByAbSlot(exactFlashMatches, abSlot)
+        }
 
-        pit.firstOrNull {
+        // 2. Exact partitionName match
+        val exactPartMatches = pit.filter {
             val pn = it.partitionName.lowercase()
             pn.isNotEmpty() && (pn == stem || pn == noLz4)
-        }?.let { return it }
+        }
+        if (exactPartMatches.isNotEmpty()) {
+            return filterByAbSlot(exactPartMatches, abSlot)
+        }
 
+        // 3. Modern Samsung Real A/B partition matching (e.g. boot.img -> boot_a / boot_b)
+        val abPartMatches = pit.filter {
+            val pn = it.partitionName.lowercase()
+            pn == "${stem}_a" || pn == "${stem}_b" || pn == "${noLz4}_a" || pn == "${noLz4}_b"
+        }
+        if (abPartMatches.isNotEmpty()) {
+            return filterByAbSlot(abPartMatches, abSlot)
+        }
+
+        // 4. Legacy Samsung partition aliases
         val alias = when (noLz4) {
             "sboot.bin" -> "bootloader"
             "modem.bin" -> "radio"
@@ -959,9 +1449,33 @@ class DownloadModeProtocol(private val binding: UsbBinding) {
             else -> null
         }
         if (alias != null) {
-            pit.firstOrNull { it.partitionName.equals(alias, ignoreCase = true) }?.let { return it }
+            val aliasMatches = pit.filter {
+                val pn = it.partitionName.lowercase()
+                pn == alias || pn == "${alias}_a" || pn == "${alias}_b"
+            }
+            if (aliasMatches.isNotEmpty()) {
+                return filterByAbSlot(aliasMatches, abSlot)
+            }
         }
-        return null
+        return emptyList()
+    }
+
+    private fun filterByAbSlot(candidates: List<PitEntry>, abSlot: DownloadModeAbSlot): List<PitEntry> {
+        if (candidates.size <= 1) return candidates
+        val slotACandidates = candidates.filter { it.partitionName.endsWith("_a", ignoreCase = true) }
+        val slotBCandidates = candidates.filter { it.partitionName.endsWith("_b", ignoreCase = true) }
+        return when (abSlot) {
+            DownloadModeAbSlot.SLOT_A -> slotACandidates.ifEmpty { listOf(candidates.first()) }
+            DownloadModeAbSlot.SLOT_B -> slotBCandidates.ifEmpty { listOf(candidates.last()) }
+            DownloadModeAbSlot.BOTH -> {
+                val combined = slotACandidates + slotBCandidates
+                combined.ifEmpty { candidates }
+            }
+            DownloadModeAbSlot.AUTO -> {
+                // Default to _a (or single matching entry) when firmware doesn't explicitly suffix slot
+                slotACandidates.ifEmpty { listOf(candidates.first()) }
+            }
+        }
     }
 
     private fun tarPadding(size: Long): Long {

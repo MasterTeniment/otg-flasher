@@ -4,8 +4,12 @@
     <uses-feature
         android:name="android.hardware.usb.host"
         android:required="true" />
+    <uses-feature
+        android:name="android.software.leanback"
+        android:required="false" />
 
-    <!-- Standard Google Play-compliant permissions (NO MANAGE_EXTERNAL_STORAGE, NO Root) -->
+    <!-- Standard permissions (NO MANAGE_EXTERNAL_STORAGE, NO Root). INTERNET is used strictly for local Wi-Fi Wireless Download Mode (TCP 13579). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -28,6 +32,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
 
             <intent-filter>

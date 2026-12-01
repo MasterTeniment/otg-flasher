@@ -64,6 +64,7 @@ import androidx.compose.material.icons.filled.Transform
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.UsbOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -113,15 +114,22 @@ import com.otgflashtool.app.i18n.AppLanguage
 import com.otgflashtool.app.i18n.AppStrings
 import com.otgflashtool.app.i18n.UiStrings
 import com.otgflashtool.app.protocol.AdbProtocol
+import com.otgflashtool.app.protocol.DownloadModeAbSlot
+import com.otgflashtool.app.protocol.DownloadModeFlashOptions
 import com.otgflashtool.app.protocol.DownloadModeProtocol
+import com.otgflashtool.app.protocol.DownloadModeRebootMode
 import com.otgflashtool.app.protocol.DownloadModeSlotInput
 import com.otgflashtool.app.protocol.FastbootProtocol
 import com.otgflashtool.app.protocol.PitEntry
+import com.otgflashtool.app.protocol.ScannedPartitionItem
 import com.otgflashtool.app.service.FlashForegroundService
 import com.otgflashtool.app.usb.DetectedProtocol
 import com.otgflashtool.app.usb.NativeUsbCore
 import com.otgflashtool.app.usb.UsbBinding
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -141,7 +149,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v2.8.4"
+private const val APP_VERSION_LABEL = "v3.0.0"
 
 data class PickedFile(
     val uri: Uri,
@@ -159,7 +167,8 @@ private val FIRMWARE_SLOTS = listOf(
     FirmwareSlotMeta("BL", Color(0xFF60A5FA)),
     FirmwareSlotMeta("AP", Color(0xFF34D399)),
     FirmwareSlotMeta("CP", Color(0xFFFBBF24)),
-    FirmwareSlotMeta("CSC", Color(0xFFC084FC))
+    FirmwareSlotMeta("CSC", Color(0xFFC084FC)),
+    FirmwareSlotMeta("UMS", Color(0xFFF472B6))
 )
 
 class MainActivity : ComponentActivity() {
@@ -181,6 +190,9 @@ class MainActivity : ComponentActivity() {
     private var showLanguagePickerDialog by mutableStateOf(false)
     private var showDisclaimerDialog by mutableStateOf(false)
     private var disclaimerAlreadyAccepted by mutableStateOf(false)
+    private var wirelessHost by mutableStateOf(DownloadModeProtocol.DEFAULT_WIRELESS_HOST)
+    private var wirelessPort by mutableStateOf(DownloadModeProtocol.DEFAULT_WIRELESS_PORT.toString())
+    private val multiTargetStatuses = mutableStateMapOf<String, String>()
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -304,7 +316,7 @@ class MainActivity : ComponentActivity() {
             editor.putBoolean(KEY_LANGUAGE_CHOSEN, true)
         }
         editor.apply()
-        if (activeBinding == null) {
+        if (activeBinding == null && activeDownloadMode == null) {
             refreshUsbDevices()
         }
     }
@@ -347,9 +359,10 @@ class MainActivity : ComponentActivity() {
         runOnUiThread {
             attachedDevices.clear()
             attachedDevices.addAll(list)
-            if (list.isEmpty() && activeBinding == null) {
+            val hasActive = activeBinding != null || activeDownloadMode != null
+            if (list.isEmpty() && !hasActive) {
                 statusMessage = if (hasUsbHostFeature) ui.usbNoDevice else ui.usbNoHostWarning
-            } else if (activeBinding == null) {
+            } else if (!hasActive) {
                 statusMessage = ui.usbDevicesFound(list.size)
             }
         }
@@ -372,6 +385,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun disconnectActive() {
+        val prevDl = activeDownloadMode
+        if (prevDl != null) {
+            if (prevDl.isWireless) {
+                Thread { prevDl.closeTransport() }.start()
+            } else {
+                prevDl.closeTransport()
+            }
+        }
         activeBinding?.close()
         activeBinding = null
         activeDownloadMode = null
@@ -381,6 +402,57 @@ class MainActivity : ComponentActivity() {
         progressFraction = 0f
         progressLabel = ""
         statusMessage = strings().usbDisconnectedMsg
+    }
+
+    private fun connectWirelessDownloadMode(host: String, portStr: String, enhancedSpeed: Boolean) {
+        if (isBusy) return
+        val cleanHost = host.trim().ifBlank { DownloadModeProtocol.DEFAULT_WIRELESS_HOST }
+        val port = portStr.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+            ?: DownloadModeProtocol.DEFAULT_WIRELESS_PORT
+        isBusy = true
+        progressFraction = 0.25f
+        progressLabel = strings().wirelessConnectingMsg
+        statusMessage = strings().wirelessConnectingMsg
+
+        Thread {
+            var dl: DownloadModeProtocol? = null
+            var promoted = false
+            try {
+                activeDownloadMode?.closeTransport()
+                activeBinding?.close()
+                runOnUiThread {
+                    activeBinding = null
+                    activeDownloadMode = null
+                    activeFastboot = null
+                    activeAdb = null
+                    pitEntries = emptyList()
+                }
+                addLog("اتصال بی‌سیم (NetOdin TCP) به $cleanHost:$port...")
+                dl = DownloadModeProtocol.connectWireless(cleanHost, port)
+                dl.ensureHandshake({ addLog(it) }, enhancedSpeed = enhancedSpeed)
+                val dumpedPit = runCatching { dl.dumpPit { addLog(it) } }.getOrElse { emptyList() }
+                runCatching { dl.endSessionOnly { addLog(it) } }
+                promoted = true
+                val endpoint = "$cleanHost:$port"
+                runOnUiThread {
+                    activeDownloadMode = dl
+                    pitEntries = dumpedPit
+                    statusMessage = strings().wirelessConnectedMsg(endpoint)
+                }
+            } catch (e: Exception) {
+                if (!promoted) dl?.closeTransport()
+                addLog("Wireless connection error: ${e.message ?: "unknown"}")
+                runOnUiThread {
+                    statusMessage = e.message ?: "Wireless Connection Error"
+                }
+            } finally {
+                runOnUiThread {
+                    isBusy = false
+                    progressFraction = 0f
+                    progressLabel = ""
+                }
+            }
+        }.start()
     }
 
     private fun connectToDevice(device: UsbDevice) {
@@ -507,7 +579,19 @@ class MainActivity : ComponentActivity() {
 
         val slotFiles = remember { mutableStateMapOf<String, PickedFile>() }
         var pickingSlotKey by remember { mutableStateOf("AP") }
-        var autoReboot by remember { mutableStateOf(true) }
+        var postFlashRebootMode by remember { mutableStateOf(DownloadModeRebootMode.REBOOT) }
+        var verifyMd5 by remember { mutableStateOf(true) }
+        var enhancedSpeed by remember { mutableStateOf(true) }
+        var autoRepartitionCsc by remember { mutableStateOf(false) }
+        var eraseUserdata by remember { mutableStateOf(false) }
+        var tflashMode by remember { mutableStateOf(false) }
+        var repartitionMode by remember { mutableStateOf(false) }
+        var selectedAbSlot by remember { mutableStateOf(DownloadModeAbSlot.AUTO) }
+        var customPitFile by remember { mutableStateOf<PickedFile?>(null) }
+        var scannedPartitions by remember { mutableStateOf<List<ScannedPartitionItem>>(emptyList()) }
+        val excludedPartitionKeys = remember { mutableStateMapOf<String, Boolean>() }
+        var showDangerousFlashConfirm by remember { mutableStateOf(false) }
+        var pendingMultiTargetFlash by remember { mutableStateOf(false) }
 
         var fastbootFile by remember { mutableStateOf<PickedFile?>(null) }
         var fastbootPartition by remember { mutableStateOf("boot") }
@@ -535,7 +619,18 @@ class MainActivity : ComponentActivity() {
             if (uri != null) {
                 val picked = resolvePickedFile(uri)
                 slotFiles[pickingSlotKey] = picked
+                scannedPartitions = emptyList()
+                excludedPartitionKeys.clear()
                 addLog("Slot $pickingSlotKey selected via SAF: ${picked.name} (${formatBytes(picked.size)})")
+            }
+        }
+
+        val pitPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val picked = resolvePickedFile(uri)
+                customPitFile = picked
+                repartitionMode = true
+                addLog("Custom PIT file selected: ${picked.name} (${formatBytes(picked.size)})")
             }
         }
 
@@ -755,7 +850,7 @@ class MainActivity : ComponentActivity() {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (selectedTab <= 1) {
-                    UsbConnectionCard(s = s)
+                    UsbConnectionCard(s = s, enhancedSpeed = enhancedSpeed)
                 }
 
                 if (progressFraction > 0f || isBusy) {
@@ -790,20 +885,282 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                fun collectSelectedSlotInputs(): List<DownloadModeSlotInput> =
+                    FIRMWARE_SLOTS.mapNotNull { meta ->
+                        val f = slotFiles[meta.key]
+                        if (f != null && f.enabled) {
+                            DownloadModeSlotInput(meta.key, f.uri, f.name, f.size)
+                        } else {
+                            null
+                        }
+                    }
+
+                fun buildCurrentFlashOptions(): DownloadModeFlashOptions =
+                    DownloadModeFlashOptions(
+                        rebootMode = postFlashRebootMode,
+                        verifyMd5 = verifyMd5,
+                        enhancedSpeed = enhancedSpeed,
+                        eraseUserdata = eraseUserdata,
+                        tflash = tflashMode,
+                        repartition = repartitionMode,
+                        autoRepartitionCsc = autoRepartitionCsc,
+                        abSlot = selectedAbSlot,
+                        pitOverrideUri = customPitFile?.uri,
+                        excludedPartitionKeys = excludedPartitionKeys.filterValues { it }.keys.toSet()
+                    )
+
+                fun startDownloadModeFlashConfirmed() {
+                    val dl = activeDownloadMode ?: return
+                    val selectedInputs = collectSelectedSlotInputs()
+                    if (selectedInputs.isEmpty()) return
+                    val options = buildCurrentFlashOptions()
+
+                    scope.launch {
+                        isBusy = true
+                        progressFraction = 0.01f
+                        progressLabel = s.processing
+                        FlashForegroundService.update(
+                            this@MainActivity,
+                            s.notifFlashTitle,
+                            s.notifFlashKeepConnected,
+                            1
+                        )
+                        var lastNotifPct = -1
+                        try {
+                            withContext(Dispatchers.IO) {
+                                dl.ensureHandshake({ addLog(it) }, enhancedSpeed = options.enhancedSpeed)
+                                val pit = pitEntries.ifEmpty {
+                                    dl.dumpPit { addLog(it) }.also { loaded ->
+                                        runOnUiThread { pitEntries = loaded }
+                                    }
+                                }
+                                dl.flashSlots(
+                                    resolver = contentResolver,
+                                    slots = selectedInputs,
+                                    pit = pit,
+                                    options = options,
+                                    onLog = { addLog(it) },
+                                    onProgress = { sent, total, label ->
+                                        val frac = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
+                                        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                        if (pct != lastNotifPct) {
+                                            lastNotifPct = pct
+                                            FlashForegroundService.update(
+                                                this@MainActivity,
+                                                "${s.notifFlashTitle} ($pct%)",
+                                                "$label — ${s.notifFlashKeepConnected}",
+                                                pct
+                                            )
+                                        }
+                                        runOnUiThread {
+                                            progressFraction = frac.coerceIn(0f, 1f)
+                                            progressLabel = "$label (${formatBytes(sent)} / ${formatBytes(total)})"
+                                        }
+                                    }
+                                )
+                            }
+                            progressFraction = 1f
+                            statusMessage = s.flashPassMsg
+                        } catch (e: Exception) {
+                            addLog("Flash error: ${e.message}")
+                            statusMessage = e.message ?: "Flash Error"
+                        } finally {
+                            FlashForegroundService.stop(this@MainActivity)
+                            isBusy = false
+                        }
+                    }
+                }
+
+                fun startMultiTargetHubFlashConfirmed() {
+                    val selectedInputs = collectSelectedSlotInputs()
+                    if (selectedInputs.isEmpty()) return
+                    val usbTargets = attachedDevices.filter {
+                        NativeUsbCore.detectProtocol(it) == DetectedProtocol.DOWNLOAD_MODE
+                    }
+                    if (usbTargets.size < 2) return
+                    val unpermitted = usbTargets.firstOrNull { !usbManager.hasPermission(it) }
+                    if (unpermitted != null) {
+                        addLog("نیاز به تایید مجوز USB برای ${NativeUsbCore.describeDevice(unpermitted)} جهت فلش چنددستگاهی.")
+                        requestPermissionAndConnect(unpermitted)
+                        return
+                    }
+                    val options = buildCurrentFlashOptions()
+
+                    scope.launch {
+                        isBusy = true
+                        progressFraction = 0.01f
+                        progressLabel = s.flashAllUsbBtn(usbTargets.size)
+                        multiTargetStatuses.clear()
+                        usbTargets.forEach { dev ->
+                            multiTargetStatuses[NativeUsbCore.describeDevice(dev)] = "Queued..."
+                        }
+                        FlashForegroundService.update(
+                            this@MainActivity,
+                            s.flashAllUsbBtn(usbTargets.size),
+                            s.notifFlashKeepConnected,
+                            1
+                        )
+                        val progressMap = mutableMapOf<String, Float>()
+                        try {
+                            val errors = withContext(Dispatchers.IO) {
+                                val failureList = mutableListOf<String>()
+                                coroutineScope {
+                                    usbTargets.map { dev ->
+                                        val tag = NativeUsbCore.describeDevice(dev)
+                                        async(Dispatchers.IO) {
+                                            var extraBinding: UsbBinding? = null
+                                            try {
+                                                val activeMatches =
+                                                    activeBinding?.device?.deviceId == dev.deviceId && activeDownloadMode != null
+                                                val dl = if (activeMatches) {
+                                                    activeDownloadMode!!
+                                                } else {
+                                                    val b = NativeUsbCore.bindDevice(usbManager, dev) { addLog("[$tag] $it") }
+                                                    extraBinding = b
+                                                    DownloadModeProtocol(b)
+                                                }
+                                                dl.ensureHandshake({ addLog("[$tag] $it") }, enhancedSpeed = options.enhancedSpeed)
+                                                val targetPit = dl.dumpPit { addLog("[$tag] $it") }
+                                                dl.flashSlots(
+                                                    resolver = contentResolver,
+                                                    slots = selectedInputs,
+                                                    pit = targetPit,
+                                                    options = options,
+                                                    onLog = { addLog("[$tag] $it") },
+                                                    onProgress = { sent, total, label ->
+                                                        val frac = if (total > 0L) (sent.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                                                        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                                        runOnUiThread {
+                                                            multiTargetStatuses[tag] = "$pct% · $label"
+                                                            progressMap[tag] = frac
+                                                            val avg = if (progressMap.isNotEmpty()) progressMap.values.average().toFloat() else frac
+                                                            progressFraction = avg.coerceIn(0f, 1f)
+                                                            progressLabel = "${usbTargets.size} Targets · ${(avg * 100).toInt()}%"
+                                                        }
+                                                    }
+                                                )
+                                                runOnUiThread { multiTargetStatuses[tag] = "PASS!" }
+                                            } catch (e: Exception) {
+                                                val msg = e.message ?: "Error"
+                                                addLog("[$tag] Multi-flash error: $msg")
+                                                synchronized(failureList) { failureList.add("$tag: $msg") }
+                                                runOnUiThread { multiTargetStatuses[tag] = "Error: $msg" }
+                                            } finally {
+                                                extraBinding?.close()
+                                            }
+                                        }
+                                    }.awaitAll()
+                                }
+                                failureList
+                            }
+                            if (errors.isEmpty()) {
+                                progressFraction = 1f
+                                statusMessage = s.flashPassMsg
+                            } else {
+                                statusMessage = errors.first()
+                            }
+                        } finally {
+                            FlashForegroundService.stop(this@MainActivity)
+                            isBusy = false
+                        }
+                    }
+                }
+
+                if (showDangerousFlashConfirm) {
+                    val activeFlags = buildList {
+                        if (eraseUserdata) add("• ${s.eraseUserdataLabel}")
+                        if (tflashMode) add("• ${s.tflashLabel}")
+                        if (repartitionMode || customPitFile != null) add("• ${s.repartitionLabel}")
+                        if (autoRepartitionCsc) add("• ${s.autoRepartitionCscLabel}")
+                    }.joinToString("\n")
+                    AlertDialog(
+                        onDismissRequest = { showDangerousFlashConfirm = false },
+                        containerColor = Color(0xFF111827),
+                        titleContentColor = Color.White,
+                        textContentColor = Color(0xFFCBD5E1),
+                        icon = {
+                            Icon(
+                                Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = Color(0xFFFBBF24),
+                                modifier = Modifier.size(30.dp)
+                            )
+                        },
+                        title = { Text(s.flashDangerConfirmTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+                        text = { Text(activeFlags, fontSize = 13.sp, lineHeight = 20.sp) },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showDangerousFlashConfirm = false
+                                    if (pendingMultiTargetFlash) {
+                                        startMultiTargetHubFlashConfirmed()
+                                    } else {
+                                        startDownloadModeFlashConfirmed()
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                            ) {
+                                Text(s.flashDangerConfirmBtn)
+                            }
+                        },
+                        dismissButton = {
+                            OutlinedButton(onClick = { showDangerousFlashConfirm = false }) {
+                                Text(s.closeBtn)
+                            }
+                        }
+                    )
+                }
+
                 when (selectedTab) {
                     0 -> DownloadModeFourFileTab(
                         s = s,
                         slotFiles = slotFiles,
-                        autoReboot = autoReboot,
-                        onAutoRebootChange = { autoReboot = it },
+                        postFlashRebootMode = postFlashRebootMode,
+                        onPostFlashRebootModeChange = { postFlashRebootMode = it },
+                        verifyMd5 = verifyMd5,
+                        onVerifyMd5Change = { verifyMd5 = it },
+                        enhancedSpeed = enhancedSpeed,
+                        onEnhancedSpeedChange = { enhancedSpeed = it },
+                        autoRepartitionCsc = autoRepartitionCsc,
+                        onAutoRepartitionCscChange = { autoRepartitionCsc = it },
+                        eraseUserdata = eraseUserdata,
+                        onEraseUserdataChange = { eraseUserdata = it },
+                        tflashMode = tflashMode,
+                        onTflashModeChange = { tflashMode = it },
+                        repartitionMode = repartitionMode,
+                        onRepartitionModeChange = { repartitionMode = it },
+                        abSlot = selectedAbSlot,
+                        onAbSlotChange = {
+                            selectedAbSlot = it
+                            scannedPartitions = emptyList()
+                            excludedPartitionKeys.clear()
+                        },
+                        customPitFile = customPitFile,
+                        onPickPitFile = { pitPicker.launch(arrayOf("*/*")) },
+                        onClearPitFile = { customPitFile = null },
+                        scannedPartitions = scannedPartitions,
+                        excludedPartitionKeys = excludedPartitionKeys,
+                        onTogglePartition = { key, included ->
+                            if (included) {
+                                excludedPartitionKeys.remove(key)
+                            } else {
+                                excludedPartitionKeys[key] = true
+                            }
+                        },
                         onPickSlot = { key ->
                             pickingSlotKey = key
                             slotPicker.launch(arrayOf("*/*"))
                         },
                         onToggleSlot = { key, enabled ->
                             slotFiles[key]?.let { slotFiles[key] = it.copy(enabled = enabled) }
+                            scannedPartitions = emptyList()
+                            excludedPartitionKeys.clear()
                         },
-                        onClearSlot = { key -> slotFiles.remove(key) },
+                        onClearSlot = { key ->
+                            slotFiles.remove(key)
+                            scannedPartitions = emptyList()
+                            excludedPartitionKeys.clear()
+                        },
                         onReadPit = {
                             val dl = activeDownloadMode ?: return@DownloadModeFourFileTab
                             scope.launch {
@@ -811,7 +1168,7 @@ class MainActivity : ComponentActivity() {
                                 progressLabel = s.readPitBtn
                                 try {
                                     val entries = withContext(Dispatchers.IO) {
-                                        dl.ensureHandshake { addLog(it) }
+                                        dl.ensureHandshake({ addLog(it) }, enhancedSpeed = enhancedSpeed)
                                         val list = dl.dumpPit { addLog(it) }
                                         runCatching { dl.endSessionOnly { addLog(it) } }
                                         list
@@ -827,71 +1184,97 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        onStartFlash = {
+                        onInspectPartitions = {
                             val dl = activeDownloadMode ?: return@DownloadModeFourFileTab
-                            val selectedInputs = FIRMWARE_SLOTS.mapNotNull { meta ->
-                                val f = slotFiles[meta.key]
-                                if (f != null && f.enabled) {
-                                    DownloadModeSlotInput(meta.key, f.uri, f.name, f.size)
-                                } else {
-                                    null
-                                }
-                            }
+                            val selectedInputs = collectSelectedSlotInputs()
                             if (selectedInputs.isEmpty()) return@DownloadModeFourFileTab
-
                             scope.launch {
                                 isBusy = true
-                                progressFraction = 0.01f
-                                progressLabel = s.processing
-                                FlashForegroundService.update(
-                                    this@MainActivity,
-                                    s.notifFlashTitle,
-                                    s.notifFlashKeepConnected,
-                                    1
-                                )
-                                var lastNotifPct = -1
+                                progressLabel = s.inspectPartitionsBtn
                                 try {
-                                    withContext(Dispatchers.IO) {
-                                        dl.ensureHandshake { addLog(it) }
+                                    val list = withContext(Dispatchers.IO) {
                                         val pit = pitEntries.ifEmpty {
-                                            dl.dumpPit { addLog(it) }.also { loaded ->
-                                                runOnUiThread { pitEntries = loaded }
-                                            }
+                                            dl.ensureHandshake({ addLog(it) }, enhancedSpeed = enhancedSpeed)
+                                            val dumped = dl.dumpPit { addLog(it) }
+                                            runCatching { dl.endSessionOnly { addLog(it) } }
+                                            runOnUiThread { pitEntries = dumped }
+                                            dumped
                                         }
-                                        dl.flashSlots(
-                                            resolver = contentResolver,
-                                            slots = selectedInputs,
-                                            pit = pit,
-                                            autoReboot = autoReboot,
-                                            onLog = { addLog(it) },
-                                            onProgress = { sent, total, label ->
-                                                val frac = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
-                                                val pct = (frac * 100f).toInt().coerceIn(0, 100)
-                                                if (pct != lastNotifPct) {
-                                                    lastNotifPct = pct
-                                                    FlashForegroundService.update(
-                                                        this@MainActivity,
-                                                        "${s.notifFlashTitle} ($pct%)",
-                                                        "$label — ${s.notifFlashKeepConnected}",
-                                                        pct
-                                                    )
-                                                }
-                                                runOnUiThread {
-                                                    progressFraction = frac.coerceIn(0f, 1f)
-                                                    progressLabel = "$label (${formatBytes(sent)} / ${formatBytes(total)})"
-                                                }
-                                            }
-                                        )
+                                        dl.previewPartitions(contentResolver, selectedInputs, pit, selectedAbSlot) {
+                                            addLog(it)
+                                        }
                                     }
-                                    progressFraction = 1f
-                                    statusMessage = s.flashPassMsg
+                                    scannedPartitions = list
+                                    excludedPartitionKeys.clear()
+                                    statusMessage = s.partitionsSelectedTitle(list.size, list.size)
                                 } catch (e: Exception) {
-                                    addLog("Flash error: ${e.message}")
-                                    statusMessage = e.message ?: "Flash Error"
+                                    addLog("Scan partitions error: ${e.message}")
+                                    statusMessage = e.message ?: "Scan Error"
                                 } finally {
-                                    FlashForegroundService.stop(this@MainActivity)
+                                    isBusy = false
+                                    progressLabel = ""
+                                }
+                            }
+                        },
+                        onRebootDevice = {
+                            val dl = activeDownloadMode ?: return@DownloadModeFourFileTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    withContext(Dispatchers.IO) { dl.rebootDevice { addLog(it) } }
+                                    statusMessage = s.rebootDeviceSentMsg
+                                } catch (e: Exception) {
+                                    addLog("Reboot error: ${e.message}")
+                                    statusMessage = e.message ?: "Reboot Error"
+                                } finally {
                                     isBusy = false
                                 }
+                            }
+                        },
+                        onRedownloadDevice = {
+                            val dl = activeDownloadMode ?: return@DownloadModeFourFileTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    withContext(Dispatchers.IO) { dl.rebootToDownloadMode { addLog(it) } }
+                                    statusMessage = s.rebootDeviceSentMsg
+                                } catch (e: Exception) {
+                                    addLog("Redownload error: ${e.message}")
+                                    statusMessage = e.message ?: "Redownload Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onShutdownDevice = {
+                            val dl = activeDownloadMode ?: return@DownloadModeFourFileTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    withContext(Dispatchers.IO) { dl.shutdownDevice { addLog(it) } }
+                                    statusMessage = s.rebootDeviceSentMsg
+                                } catch (e: Exception) {
+                                    addLog("Shutdown error: ${e.message}")
+                                    statusMessage = e.message ?: "Shutdown Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onStartFlash = {
+                            pendingMultiTargetFlash = false
+                            if (eraseUserdata || tflashMode || repartitionMode || customPitFile != null) {
+                                showDangerousFlashConfirm = true
+                            } else {
+                                startDownloadModeFlashConfirmed()
+                            }
+                        },
+                        onFlashAllUsb = {
+                            pendingMultiTargetFlash = true
+                            if (eraseUserdata || tflashMode || repartitionMode || customPitFile != null) {
+                                showDangerousFlashConfirm = true
+                            } else {
+                                startMultiTargetHubFlashConfirmed()
                             }
                         }
                     )
@@ -1227,8 +1610,10 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun UsbConnectionCard(s: UiStrings) {
-        val connected = activeBinding != null
+    private fun UsbConnectionCard(s: UiStrings, enhancedSpeed: Boolean) {
+        val connected = activeBinding != null || activeDownloadMode != null
+        var showWireless by remember { mutableStateOf(false) }
+
         Card(
             colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
             shape = RoundedCornerShape(16.dp),
@@ -1319,6 +1704,76 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+
+                if (!connected) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF0B1220), RoundedCornerShape(10.dp))
+                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                            .clickable { showWireless = !showWireless }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Default.Wifi,
+                                contentDescription = null,
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = s.usbWirelessToggleTitle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFFCBD5E1),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showWireless) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showWireless) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = wirelessHost,
+                                onValueChange = { wirelessHost = it },
+                                label = { Text(s.wirelessIpLabel, fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.5f)
+                            )
+                            OutlinedTextField(
+                                value = wirelessPort,
+                                onValueChange = { wirelessPort = it },
+                                label = { Text(s.wirelessPortLabel, fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.9f)
+                            )
+                            Button(
+                                onClick = { connectWirelessDownloadMode(wirelessHost, wirelessPort, enhancedSpeed) },
+                                enabled = !isBusy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
+                            ) {
+                                Text(s.wirelessConnectBtn, fontSize = 11.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1327,16 +1782,49 @@ class MainActivity : ComponentActivity() {
     private fun DownloadModeFourFileTab(
         s: UiStrings,
         slotFiles: Map<String, PickedFile>,
-        autoReboot: Boolean,
-        onAutoRebootChange: (Boolean) -> Unit,
+        postFlashRebootMode: DownloadModeRebootMode,
+        onPostFlashRebootModeChange: (DownloadModeRebootMode) -> Unit,
+        verifyMd5: Boolean,
+        onVerifyMd5Change: (Boolean) -> Unit,
+        enhancedSpeed: Boolean,
+        onEnhancedSpeedChange: (Boolean) -> Unit,
+        autoRepartitionCsc: Boolean,
+        onAutoRepartitionCscChange: (Boolean) -> Unit,
+        eraseUserdata: Boolean,
+        onEraseUserdataChange: (Boolean) -> Unit,
+        tflashMode: Boolean,
+        onTflashModeChange: (Boolean) -> Unit,
+        repartitionMode: Boolean,
+        onRepartitionModeChange: (Boolean) -> Unit,
+        abSlot: DownloadModeAbSlot,
+        onAbSlotChange: (DownloadModeAbSlot) -> Unit,
+        customPitFile: PickedFile?,
+        onPickPitFile: () -> Unit,
+        onClearPitFile: () -> Unit,
+        scannedPartitions: List<ScannedPartitionItem>,
+        excludedPartitionKeys: Map<String, Boolean>,
+        onTogglePartition: (String, Boolean) -> Unit,
         onPickSlot: (String) -> Unit,
         onToggleSlot: (String, Boolean) -> Unit,
         onClearSlot: (String) -> Unit,
         onReadPit: () -> Unit,
-        onStartFlash: () -> Unit
+        onInspectPartitions: () -> Unit,
+        onRebootDevice: () -> Unit,
+        onRedownloadDevice: () -> Unit,
+        onShutdownDevice: () -> Unit,
+        onStartFlash: () -> Unit,
+        onFlashAllUsb: () -> Unit
     ) {
         val activeSlotCount = FIRMWARE_SLOTS.count { slotFiles[it.key]?.enabled == true }
         val dlReady = activeDownloadMode != null && !isBusy
+        val usbDownloadTargetsCount = attachedDevices.count {
+            NativeUsbCore.detectProtocol(it) == DetectedProtocol.DOWNLOAD_MODE
+        }
+        var showAdvanced by remember { mutableStateOf(false) }
+        val hasAbDevicePit = pitEntries.any {
+            it.partitionName.endsWith("_a", ignoreCase = true) ||
+                it.partitionName.endsWith("_b", ignoreCase = true)
+        }
 
         Column(
             modifier = Modifier
@@ -1362,13 +1850,15 @@ class MainActivity : ComponentActivity() {
                             "BL" -> s.slotBlTitle
                             "AP" -> s.slotApTitle
                             "CP" -> s.slotCpTitle
-                            else -> s.slotCscTitle
+                            "CSC" -> s.slotCscTitle
+                            else -> s.slotUmsTitle
                         }
                         val slotHint = when (slotMeta.key) {
                             "BL" -> s.slotBlHint
                             "AP" -> s.slotApHint
                             "CP" -> s.slotCpHint
-                            else -> s.slotCscHint
+                            "CSC" -> s.slotCscHint
+                            else -> s.slotUmsHint
                         }
 
                         Row(
@@ -1450,19 +1940,228 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    // 4 Post-Flash Reboot Modes
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = s.postFlashActionTitle,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFE2E8F0)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                DownloadModeRebootMode.REBOOT to s.rebootActionNormal,
+                                DownloadModeRebootMode.REDOWNLOAD to s.rebootActionRedownload,
+                                DownloadModeRebootMode.SHUTDOWN to s.rebootActionShutdown,
+                                DownloadModeRebootMode.STAY to s.rebootActionStay
+                            ).forEach { (mode, label) ->
+                                val selected = postFlashRebootMode == mode
+                                if (selected) {
+                                    Button(
+                                        onClick = { onPostFlashRebootModeChange(mode) },
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(label, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { onPostFlashRebootModeChange(mode) },
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(label, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = s.autoRebootLabel,
+                            text = s.verifyMd5Label,
                             fontSize = 13.sp,
                             color = Color(0xFFE2E8F0),
                             modifier = Modifier.weight(1f)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Switch(checked = autoReboot, onCheckedChange = onAutoRebootChange)
+                        Switch(checked = verifyMd5, onCheckedChange = onVerifyMd5Change)
+                    }
+
+                    // Expandable Advanced Options (A/B, Enhanced Speed, CSC Auto Re-Partition, Erase Userdata, TFlash, PIT)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF0B1220), RoundedCornerShape(10.dp))
+                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                            .clickable { showAdvanced = !showAdvanced }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = s.advancedOptionsTitle,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (hasAbDevicePit || eraseUserdata || tflashMode || repartitionMode || autoRepartitionCsc || enhancedSpeed) Color(0xFF60A5FA) else Color(0xFFCBD5E1),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = if (showAdvanced) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showAdvanced) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF0B1220), RoundedCornerShape(12.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = s.abSlotTitle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF93C5FD)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    DownloadModeAbSlot.AUTO to s.abAutoLabel,
+                                    DownloadModeAbSlot.SLOT_A to s.abSlotALabel,
+                                    DownloadModeAbSlot.SLOT_B to s.abSlotBLabel,
+                                    DownloadModeAbSlot.BOTH to s.abBothLabel
+                                ).forEach { (slotOption, label) ->
+                                    val selected = abSlot == slotOption
+                                    if (selected) {
+                                        Button(
+                                            onClick = { onAbSlotChange(slotOption) },
+                                            enabled = !isBusy,
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(label, fontSize = 10.sp, maxLines = 1)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { onAbSlotChange(slotOption) },
+                                            enabled = !isBusy,
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(label, fontSize = 10.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = Color(0xFF1E293B))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.enhancedSpeedLabel, fontSize = 12.sp, color = Color(0xFF34D399), fontWeight = FontWeight.SemiBold)
+                                    Text(s.enhancedSpeedHint, fontSize = 10.sp, color = Color(0xFF94A3B8), lineHeight = 14.sp)
+                                }
+                                Switch(checked = enhancedSpeed, onCheckedChange = onEnhancedSpeedChange)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.autoRepartitionCscLabel, fontSize = 12.sp, color = Color(0xFF93C5FD), fontWeight = FontWeight.SemiBold)
+                                    Text(s.autoRepartitionCscHint, fontSize = 10.sp, color = Color(0xFF94A3B8), lineHeight = 14.sp)
+                                }
+                                Switch(checked = autoRepartitionCsc, onCheckedChange = onAutoRepartitionCscChange)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.eraseUserdataLabel, fontSize = 12.sp, color = Color(0xFFFCA5A5), fontWeight = FontWeight.SemiBold)
+                                    Text(s.eraseUserdataHint, fontSize = 10.sp, color = Color(0xFF94A3B8), lineHeight = 14.sp)
+                                }
+                                Switch(checked = eraseUserdata, onCheckedChange = onEraseUserdataChange)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.tflashLabel, fontSize = 12.sp, color = Color(0xFFFCD34D), fontWeight = FontWeight.SemiBold)
+                                    Text(s.tflashHint, fontSize = 10.sp, color = Color(0xFF94A3B8), lineHeight = 14.sp)
+                                }
+                                Switch(checked = tflashMode, onCheckedChange = onTflashModeChange)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(s.repartitionLabel, fontSize = 12.sp, color = Color(0xFFC084FC), fontWeight = FontWeight.SemiBold)
+                                    Text(s.repartitionHint, fontSize = 10.sp, color = Color(0xFF94A3B8), lineHeight = 14.sp)
+                                }
+                                Switch(checked = repartitionMode, onCheckedChange = onRepartitionModeChange)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = onPickPitFile,
+                                    enabled = !isBusy,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = customPitFile?.name ?: s.pickPitBtn,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (customPitFile != null && !isBusy) {
+                                    OutlinedButton(
+                                        onClick = onClearPitFile,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(s.clearPitText, fontSize = 11.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Row(
@@ -1472,25 +2171,187 @@ class MainActivity : ComponentActivity() {
                         OutlinedButton(
                             onClick = onReadPit,
                             enabled = dlReady,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(s.readPitBtn, fontSize = 13.sp, maxLines = 1)
+                            Text(s.readPitBtn, fontSize = 12.sp, maxLines = 1)
                         }
-                        Button(
-                            onClick = onStartFlash,
+                        OutlinedButton(
+                            onClick = onInspectPartitions,
                             enabled = dlReady && activeSlotCount > 0,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                            modifier = Modifier.weight(1.4f)
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1.3f)
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(s.inspectPartitionsBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    // Standalone power commands: Reboot / Redownload / Shutdown
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRebootDevice,
+                            enabled = dlReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.rebootDeviceBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onRedownloadDevice,
+                            enabled = dlReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.redownloadBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onShutdownDevice,
+                            enabled = dlReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.shutdownBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    Button(
+                        onClick = onStartFlash,
+                        enabled = dlReady && activeSlotCount > 0,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (activeSlotCount > 1) s.startFlashMultiBtn(activeSlotCount) else s.startFlashBtn,
+                            fontSize = 13.sp,
+                            maxLines = 1
+                        )
+                    }
+
+                    if (usbDownloadTargetsCount >= 2) {
+                        Button(
+                            onClick = onFlashAllUsb,
+                            enabled = !isBusy && activeSlotCount > 0,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Usb, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (activeSlotCount > 1) s.startFlashMultiBtn(activeSlotCount) else s.startFlashBtn,
-                                fontSize = 13.sp,
-                                maxLines = 1
+                                text = s.flashAllUsbBtn(usbDownloadTargetsCount),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                        }
+                    }
+                }
+            }
+
+            if (multiTargetStatuses.isNotEmpty()) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = s.multiTargetStatusTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = Color(0xFF34D399)
+                        )
+                        multiTargetStatuses.forEach { (deviceLabel, status) ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF0B1220), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = deviceLabel,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFE2E8F0),
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = status,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = when {
+                                        status == "PASS!" -> Color(0xFF34D399)
+                                        status.startsWith("Error") -> Color(0xFFFCA5A5)
+                                        else -> Color(0xFF60A5FA)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (scannedPartitions.isNotEmpty()) {
+                val selectedCount = scannedPartitions.count { excludedPartitionKeys[it.key] != true }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = s.partitionsSelectedTitle(selectedCount, scannedPartitions.size),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = Color(0xFF93C5FD)
+                        )
+                        scannedPartitions.forEach { part ->
+                            val included = excludedPartitionKeys[part.key] != true
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF0B1220), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = included,
+                                    enabled = !isBusy,
+                                    onCheckedChange = { checked -> onTogglePartition(part.key, checked) }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "[${part.slotKey}] ${part.partitionName} (#${part.partitionId})",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = if (included) Color(0xFFF1F5F9) else Color(0xFF64748B)
+                                    )
+                                    Text(
+                                        text = "${part.memberName} · ${formatBytes(part.uncompressedSize)}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
