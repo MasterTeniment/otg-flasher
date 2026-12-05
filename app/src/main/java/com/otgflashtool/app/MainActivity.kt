@@ -108,8 +108,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -159,7 +161,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.1.1"
+private const val APP_VERSION_LABEL = "v3.1.2"
 
 data class PickedFile(
     val uri: Uri,
@@ -967,21 +969,37 @@ class MainActivity : ComponentActivity() {
                 TopAppBar(
                     title = {
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Text(
-                                text = "${s.appTitle} ($APP_VERSION_LABEL)",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = s.appSubtitle,
-                                fontSize = 10.sp,
-                                color = Color(0xFF94A3B8),
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = s.appTitle,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    Text(
+                                        text = "($APP_VERSION_LABEL)",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF93C5FD),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Text(
+                                    text = s.appSubtitle,
+                                    fontSize = 10.sp,
+                                    color = Color(0xFF94A3B8),
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     },
                     actions = {
@@ -1588,11 +1606,13 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 isBusy = true
                                 try {
-                                    addLog("ارسال فرمان twrp sideload به ریکاوری...")
-                                    val out = withContext(Dispatchers.IO) { adb.shell("twrp sideload") }
-                                    adbOutput = out.ifBlank { "twrp sideload sent" }
+                                    val out = withContext(Dispatchers.IO) {
+                                        adb.enterTwrpSideload { addLog(it) }
+                                    }
+                                    adbOutput = out
                                 } catch (e: Exception) {
-                                    addLog("twrp sideload note: ${e.message}")
+                                    addLog("TWRP Sideload error: ${e.message}")
+                                    statusMessage = e.message ?: "TWRP Sideload Error"
                                 } finally {
                                     isBusy = false
                                 }
@@ -1799,6 +1819,7 @@ class MainActivity : ComponentActivity() {
                                         adb.sideloadUri(
                                             resolver = contentResolver,
                                             uri = zipFile.uri,
+                                            fileName = zipFile.name,
                                             fileSize = zipFile.size,
                                             onLog = { addLog(it) },
                                             onProgress = { sent, total ->
@@ -2007,11 +2028,13 @@ class MainActivity : ComponentActivity() {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = if (connected) s.usbConnectedTitle else s.usbStatusTitle,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = if (connected) Color(0xFF34D399) else Color.White
                         )
                         Text(
@@ -2021,13 +2044,27 @@ class MainActivity : ComponentActivity() {
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (connected && activeAdb != null && adbModeState.isNotBlank()) {
+                            Text(
+                                text = s.adbModeBadge(adbModeState),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (adbModeState.equals("sideload", ignoreCase = true)) {
+                                    Color(0xFFFCD34D)
+                                } else {
+                                    Color(0xFF34D399)
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         val boundDriver = activeBinding?.driverProfile?.driverLabel
                         if (connected && !boundDriver.isNullOrBlank()) {
                             Text(
                                 text = s.usbDriverLabel(boundDriver),
                                 fontSize = 11.sp,
                                 color = Color(0xFF60A5FA),
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -2146,6 +2183,7 @@ class MainActivity : ComponentActivity() {
                                 value = wirelessHost,
                                 onValueChange = { wirelessHost = it },
                                 label = { Text(s.wirelessIpLabel, fontSize = 11.sp) },
+                                textStyle = TextStyle(textDirection = TextDirection.Ltr),
                                 singleLine = true,
                                 modifier = Modifier.weight(1.5f)
                             )
@@ -2153,6 +2191,7 @@ class MainActivity : ComponentActivity() {
                                 value = wirelessPort,
                                 onValueChange = { wirelessPort = it },
                                 label = { Text(s.wirelessPortLabel, fontSize = 11.sp) },
+                                textStyle = TextStyle(textDirection = TextDirection.Ltr),
                                 singleLine = true,
                                 modifier = Modifier.weight(0.9f)
                             )
@@ -2906,6 +2945,7 @@ class MainActivity : ComponentActivity() {
                         value = adbCommand,
                         onValueChange = onAdbCommandChange,
                         label = { Text(s.adbCmdLabel) },
+                        textStyle = TextStyle(textDirection = TextDirection.Ltr),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -2972,6 +3012,23 @@ class MainActivity : ComponentActivity() {
                         color = Color(0xFF94A3B8),
                         lineHeight = 17.sp
                     )
+
+                    if (isSideloadMode) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF451A03).copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                                .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = s.twrpSideloadActiveNotice,
+                                fontSize = 11.sp,
+                                color = Color(0xFFFDE68A),
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
 
                     OutlinedButton(
                         onClick = onPickRecoveryZip,
@@ -3048,7 +3105,15 @@ class MainActivity : ComponentActivity() {
                     OutlinedTextField(
                         value = adbPushRemotePath,
                         onValueChange = onAdbPushRemotePathChange,
-                        label = { Text(s.adbPushPathLabel, fontSize = 11.sp) },
+                        label = { Text(s.adbPushPathLabel, fontSize = 11.sp, maxLines = 1) },
+                        placeholder = {
+                            Text(
+                                text = "/sdcard/Download/...",
+                                fontSize = 12.sp,
+                                style = TextStyle(textDirection = TextDirection.Ltr)
+                            )
+                        },
+                        textStyle = TextStyle(textDirection = TextDirection.Ltr),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -3091,6 +3156,7 @@ class MainActivity : ComponentActivity() {
                         value = fastbootPartition,
                         onValueChange = onFastbootPartitionChange,
                         label = { Text(s.fastbootPartLabel) },
+                        textStyle = TextStyle(textDirection = TextDirection.Ltr),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )

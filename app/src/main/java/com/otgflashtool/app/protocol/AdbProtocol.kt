@@ -16,6 +16,7 @@ import java.security.interfaces.RSAPrivateKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
+import java.util.zip.ZipInputStream
 import kotlin.math.min
 
 class AdbProtocol(
@@ -421,16 +422,105 @@ class AdbProtocol(
                 )
             )
             onProgress(maxOf(fileSize, sentTotal), maxOf(fileSize, sentTotal))
-            onLog("فایل با موفقیت در $remotePath ذخیره شد ✅")
+            onLog("فایل با موفقیت در $remotePath ذخیره شد ($sentTotal بایت) ✅")
         } finally {
             runCatching { sendPacket(A_CLSE, localId, remoteId) }
         }
     }
 
     /**
+     * Verifies before USB transfer/sideload that the selected file is a real Android flashable
+     * package (`META-INF/com/google/android/update-binary` or `anykernel.sh`), rather than a raw
+     * `.img` or a plain archive containing an `.img` (which causes TWRP `Invalid zip file format!`).
+     */
+    private fun validateRecoveryFlashablePackage(
+        resolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        onLog: (String) -> Unit
+    ) {
+        val header = ByteArray(4)
+        val headerRead = resolver.openInputStream(uri)?.use { it.read(header) } ?: -1
+        val hasPkMagic = headerRead >= 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
+        if (!hasPkMagic) {
+            throw IllegalStateException(
+                "فایل «$fileName» یک پکیج زیپ فلش‌شدنی (PKZIP) نیست (احتمالاً فایل خام .img است). " +
+                    "فایل‌های .img را با «ADB Push» به گوشی بفرستید و داخل خود TWRP از «Install → Install Image» نصب کنید، یا به‌صورت .tar در Download Mode فلش بزنید."
+            )
+        }
+
+        var hasUpdater = false
+        val imageEntries = mutableListOf<String>()
+        runCatching {
+            resolver.openInputStream(uri)?.use { raw ->
+                ZipInputStream(raw.buffered()).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val normalized = entry.name.replace('\\', '/').trimStart('/')
+                        if (normalized.equals("META-INF/com/google/android/update-binary", ignoreCase = true) ||
+                            normalized.endsWith("/anykernel.sh", ignoreCase = true) ||
+                            normalized.equals("anykernel.sh", ignoreCase = true)
+                        ) {
+                            hasUpdater = true
+                            break
+                        }
+                        if (normalized.endsWith(".img", ignoreCase = true) && imageEntries.size < 3) {
+                            imageEntries.add(normalized)
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            }
+        }
+
+        if (!hasUpdater) {
+            val imgHint = if (imageEntries.isNotEmpty()) {
+                " داخل این زیپ فقط ایمیج (${imageEntries.joinToString()}) قرار دارد."
+            } else {
+                ""
+            }
+            throw IllegalStateException(
+                "فایل «$fileName» اسکریپت فلش ریکاوری (META-INF/com/google/android/update-binary) را ندارد و TWRP خطای Invalid zip file format می‌دهد!$imgHint\n" +
+                    "• فایل‌های .img را نباید با زیپ معمولی فلش کنید؛ در TWRP از «Install → Install Image» یا در Download Mode به‌صورت .tar استفاده کنید."
+            )
+        }
+        onLog("ساختار پکیج فلش‌شدنی تایید شد (META-INF/update-binary) ✅")
+    }
+
+    /**
+     * Triggers `twrp sideload` and treats the expected adbd USB reconnect cleanly instead of logging an error.
+     */
+    fun enterTwrpSideload(onLog: (String) -> Unit): String = synchronized(usbIoLock) {
+        if (adbMode == "sideload") {
+            onLog("گوشی هم‌اکنون در حالت ADB Sideload قرار دارد ✅")
+            return "sideload"
+        }
+        onLog("ارسال فرمان twrp sideload به ریکاوری...")
+        return try {
+            val out = shell("twrp sideload", timeoutMs = 6000)
+            onLog("فرمان Sideload ارسال شد ✅ — منتظر اتصال مجدد USB در حالت Sideload باشید.")
+            out.ifBlank { "twrp sideload sent" }
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            val expectedReconnect = msg.contains("هدر ADB") ||
+                msg.contains("Timeout") ||
+                msg.contains("بسته شد") ||
+                msg.contains("CLSE")
+            if (expectedReconnect) {
+                onLog("فرمان ورود به ADB Sideload اجرا شد ✅ — ریکاوری در حال تغییر حالت USB به Sideload است...")
+                "twrp sideload triggered (USB reconnecting)"
+            } else {
+                throw e
+            }
+        }
+    }
+
+    /**
      * Custom Recovery (TWRP / OrangeFox / SHRP) 1-click flash:
-     * 1. Pushes the .zip directly into /tmp/ or /sdcard/OTG_Flash/ via ADB Sync.
-     * 2. Executes `twrp install <path>` directly without requiring the user to open ADB Sideload!
+     * 1. Validates the flashable package contains an Android recovery updater script.
+     * 2. Pushes the .zip directly into /tmp/ or /sdcard/OTG_Flash/ via ADB Sync.
+     * 3. Executes `twrp install <path>` directly without requiring the user to open ADB Sideload!
      */
     fun flashZipInCustomRecovery(
         resolver: ContentResolver,
@@ -440,6 +530,7 @@ class AdbProtocol(
         onLog: (String) -> Unit,
         onProgress: (sent: Long, total: Long) -> Unit
     ): String {
+        validateRecoveryFlashablePackage(resolver, uri, fileName, onLog)
         val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "otg_flash.zip" }
         val targetPath = runCatching {
             val checkSd = shell("ls -d /sdcard >/dev/null 2>&1 && mkdir -p /sdcard/OTG_Flash && echo OK")
@@ -478,6 +569,7 @@ class AdbProtocol(
     fun sideloadUri(
         resolver: ContentResolver,
         uri: Uri,
+        fileName: String,
         fileSize: Long,
         onLog: (String) -> Unit,
         onProgress: (sent: Long, total: Long) -> Unit
@@ -486,9 +578,10 @@ class AdbProtocol(
         if (adbMode == "recovery") {
             throw IllegalStateException(
                 "گوشی اکنون در منوی اصلی ریکاوری (recovery::) است، نه حالت Sideload!\n" +
-                    "می‌توانید از دکمه جدید «نصب مستقیم در ریکاوری کاستوم (TWRP)» استفاده کنید یا دکمه «ورود خودکار به Sideload» را بزنید."
+                    "می‌توانید از دکمه «ارسال و نصب مستقیم در TWRP» استفاده کنید یا دکمه «ورود خودکار به Sideload» را بزنید."
             )
         }
+        validateRecoveryFlashablePackage(resolver, uri, fileName, onLog)
 
         val blockSize = 65536
         val wrteLimit = maxOf(4096, min(remoteMaxData, blockSize))
