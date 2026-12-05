@@ -42,7 +42,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -58,9 +60,12 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Transform
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.UsbOff
 import androidx.compose.material.icons.filled.Warning
@@ -126,6 +131,9 @@ import com.otgflashtool.app.service.FlashForegroundService
 import com.otgflashtool.app.usb.DetectedProtocol
 import com.otgflashtool.app.usb.NativeUsbCore
 import com.otgflashtool.app.usb.UsbBinding
+import com.otgflashtool.app.util.BugReportBuilder
+import com.otgflashtool.app.util.UpdateCheckResult
+import com.otgflashtool.app.util.UpdateChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -141,15 +149,17 @@ private const val PREFS_NAME = "otg_flashtool_prefs"
 private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v1"
 private const val KEY_LANGUAGE = "app_language_code"
 private const val KEY_LANGUAGE_CHOSEN = "app_language_chosen"
+private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
 private const val GITHUB_REPO_URL = "https://github.com/MasterTeniment/otg-flasher"
 private const val GITHUB_RELEASES_URL = "https://github.com/MasterTeniment/otg-flasher/releases"
+private const val GITHUB_ISSUES_URL = "https://github.com/MasterTeniment/otg-flasher/issues/new"
 private const val YOUTUBE_URL = "https://youtube.com/@teniment?si=7e8G_RFO-C4ffA--"
 private const val INSTAGRAM_URL = "https://www.instagram.com/tenimenttech?fqnt=MXV6MzltMmZ6eWlyYw=="
 private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.0.0"
+private const val APP_VERSION_LABEL = "v3.1.0"
 
 data class PickedFile(
     val uri: Uri,
@@ -193,6 +203,13 @@ class MainActivity : ComponentActivity() {
     private var wirelessHost by mutableStateOf(DownloadModeProtocol.DEFAULT_WIRELESS_HOST)
     private var wirelessPort by mutableStateOf(DownloadModeProtocol.DEFAULT_WIRELESS_PORT.toString())
     private val multiTargetStatuses = mutableStateMapOf<String, String>()
+    private var adbModeState by mutableStateOf("")
+    private var autoCheckUpdates by mutableStateOf(true)
+    private var updateCheckResult by mutableStateOf<UpdateCheckResult?>(null)
+    private var updateCheckError by mutableStateOf<String?>(null)
+    private var isCheckingUpdate by mutableStateOf(false)
+    private var showBugReportDialog by mutableStateOf(false)
+    private var bugReportNote by mutableStateOf("")
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -249,6 +266,7 @@ class MainActivity : ComponentActivity() {
         currentLanguage = AppLanguage.fromCode(prefs.getString(KEY_LANGUAGE, "fa"))
         val langChosen = prefs.getBoolean(KEY_LANGUAGE_CHOSEN, false)
         disclaimerAlreadyAccepted = prefs.getBoolean(KEY_DISCLAIMER_ACCEPTED, false)
+        autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
 
         // First launch order: 1) Ask Language (FA / EN) -> 2) Show Safety Disclaimer in chosen language
         if (!langChosen) {
@@ -333,6 +351,78 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun setAutoCheckUpdates(enabled: Boolean) {
+        autoCheckUpdates = enabled
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_CHECK_UPDATES, enabled)
+            .apply()
+    }
+
+    private fun runUpdateCheck(quiet: Boolean = false) {
+        if (isCheckingUpdate) return
+        isCheckingUpdate = true
+        if (!quiet) {
+            updateCheckError = null
+        }
+        Thread {
+            try {
+                val res = UpdateChecker.checkLatestRelease(APP_VERSION_LABEL)
+                runOnUiThread {
+                    updateCheckResult = res
+                    updateCheckError = null
+                    if (!quiet) {
+                        addLog("Update check: current=${res.currentVersion}, latest=${res.latestTag}, updateAvailable=${res.isUpdateAvailable}")
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: "Network error"
+                runOnUiThread {
+                    if (!quiet) {
+                        updateCheckError = msg
+                        addLog("Update check failed: $msg")
+                    }
+                }
+            } finally {
+                runOnUiThread { isCheckingUpdate = false }
+            }
+        }.start()
+    }
+
+    private fun buildDiagnosticReport(userNote: String): String {
+        val attachedSummary = attachedDevices.map { dev ->
+            val proto = NativeUsbCore.detectProtocol(dev)
+            val driver = NativeUsbCore.describeDriver(dev)
+            "${NativeUsbCore.describeDevice(dev)} [$proto · ${driver.driverLabel}]"
+        }
+        return BugReportBuilder.buildReport(
+            appVersion = APP_VERSION_LABEL,
+            hasUsbHost = hasUsbHostFeature,
+            attachedSummary = attachedSummary,
+            userNote = userNote,
+            logs = logs.toList()
+        )
+    }
+
+    private fun copyTextToClipboard(label: String, text: String, toastMessage: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        statusMessage = toastMessage
+        addLog(toastMessage)
+    }
+
+    private fun sendBugReportEmail(reportText: String) {
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = Uri.parse("mailto:$DEVELOPER_EMAIL")
+            putExtra(Intent.EXTRA_SUBJECT, "OTG FlashTool $APP_VERSION_LABEL Bug Report")
+            putExtra(Intent.EXTRA_TEXT, reportText)
+        }
+        val launched = runCatching { startActivity(intent) }.isSuccess
+        if (!launched) {
+            copyTextToClipboard("OTG FlashTool Bug Report", reportText, strings().bugReportCopiedMsg)
+        }
+    }
+
     private fun extractUsbDevice(intent: Intent?): UsbDevice? {
         if (intent == null) return null
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -398,6 +488,7 @@ class MainActivity : ComponentActivity() {
         activeDownloadMode = null
         activeFastboot = null
         activeAdb = null
+        adbModeState = ""
         pitEntries = emptyList()
         progressFraction = 0f
         progressLabel = ""
@@ -425,6 +516,7 @@ class MainActivity : ComponentActivity() {
                     activeDownloadMode = null
                     activeFastboot = null
                     activeAdb = null
+                    adbModeState = ""
                     pitEntries = emptyList()
                 }
                 addLog("اتصال بی‌سیم (NetOdin TCP) به $cleanHost:$port...")
@@ -473,6 +565,7 @@ class MainActivity : ComponentActivity() {
                     activeDownloadMode = null
                     activeFastboot = null
                     activeAdb = null
+                    adbModeState = ""
                     pitEntries = emptyList()
                 }
 
@@ -497,13 +590,14 @@ class MainActivity : ComponentActivity() {
                             progressFraction = 0.60f
                             progressLabel = "2/2 · ADB Auth..."
                         }
-                        val adb = AdbProtocol(binding)
+                        val adb = AdbProtocol(binding, filesDir)
                         val banner = adb.connectAndAuth { addLog(it) }
                         promoted = true
                         runOnUiThread {
                             activeBinding = binding
                             activeAdb = adb
-                            statusMessage = "ADB — ${banner.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                            adbModeState = adb.adbMode
+                            statusMessage = "ADB (${adb.adbMode}) — ${banner.ifBlank { NativeUsbCore.describeDevice(device) }}"
                         }
                     }
 
@@ -598,6 +692,9 @@ class MainActivity : ComponentActivity() {
         var adbCommand by remember { mutableStateOf("getprop ro.product.model") }
         var adbOutput by remember { mutableStateOf("") }
         var sideloadZipFile by remember { mutableStateOf<PickedFile?>(null) }
+        var recoveryZipFile by remember { mutableStateOf<PickedFile?>(null) }
+        var adbPushFile by remember { mutableStateOf<PickedFile?>(null) }
+        var adbPushRemotePath by remember { mutableStateOf("/sdcard/Download/") }
         var pendingApkToZipSource by remember { mutableStateOf<PickedFile?>(null) }
 
         val notifPermissionLauncher = rememberLauncherForActivityResult(
@@ -612,6 +709,12 @@ class MainActivity : ComponentActivity() {
                 if (perm != PackageManager.PERMISSION_GRANTED) {
                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
+            }
+        }
+
+        LaunchedEffect(autoCheckUpdates) {
+            if (autoCheckUpdates && updateCheckResult == null && !isCheckingUpdate) {
+                runUpdateCheck(quiet = true)
             }
         }
 
@@ -646,6 +749,79 @@ class MainActivity : ComponentActivity() {
                 val picked = resolvePickedFile(uri)
                 sideloadZipFile = picked
                 addLog("ADB Sideload ZIP selected: ${picked.name} (${formatBytes(picked.size)})")
+            }
+        }
+
+        val recoveryDirectZipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val picked = resolvePickedFile(uri)
+                recoveryZipFile = picked
+                addLog("Custom Recovery Direct ZIP selected: ${picked.name} (${formatBytes(picked.size)})")
+            }
+        }
+
+        val adbPushPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val picked = resolvePickedFile(uri)
+                adbPushFile = picked
+                adbPushRemotePath = "/sdcard/Download/${picked.name}"
+                addLog("ADB Push file selected: ${picked.name} (${formatBytes(picked.size)})")
+            }
+        }
+
+        val apkInstallPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val adb = activeAdb
+            if (uri != null && adb != null) {
+                val picked = resolvePickedFile(uri)
+                scope.launch {
+                    isBusy = true
+                    progressFraction = 0.01f
+                    progressLabel = "APK Install (${picked.name})"
+                    FlashForegroundService.update(
+                        this@MainActivity,
+                        "APK Install (${picked.name})",
+                        s.notifFlashKeepConnected,
+                        1
+                    )
+                    var lastPct = -1
+                    try {
+                        val out = withContext(Dispatchers.IO) {
+                            adb.installApk(
+                                resolver = contentResolver,
+                                uri = picked.uri,
+                                fileName = picked.name,
+                                fileSize = picked.size,
+                                onLog = { addLog(it) },
+                                onProgress = { sent, total ->
+                                    val frac = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
+                                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        FlashForegroundService.update(
+                                            this@MainActivity,
+                                            "APK Install ($pct%)",
+                                            s.notifFlashKeepConnected,
+                                            pct
+                                        )
+                                    }
+                                    runOnUiThread {
+                                        progressFraction = frac.coerceIn(0f, 1f)
+                                        progressLabel = "${picked.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                    }
+                                }
+                            )
+                        }
+                        progressFraction = 1f
+                        adbOutput = out.ifBlank { s.adbInstallApkDone(picked.name) }
+                        statusMessage = s.adbInstallApkDone(picked.name)
+                    } catch (e: Exception) {
+                        addLog("APK install error: ${e.message}")
+                        statusMessage = e.message ?: "APK Install Error"
+                    } finally {
+                        FlashForegroundService.stop(this@MainActivity)
+                        isBusy = false
+                    }
+                }
             }
         }
 
@@ -758,6 +934,31 @@ class MainActivity : ComponentActivity() {
                 onCloseOnly = {
                     if (disclaimerAlreadyAccepted) showDisclaimerDialog = false
                 }
+            )
+        }
+
+        if (showBugReportDialog) {
+            BugReportDialog(
+                s = s,
+                userNote = bugReportNote,
+                onUserNoteChange = { bugReportNote = it },
+                onSendEmail = {
+                    val report = buildDiagnosticReport(bugReportNote)
+                    showBugReportDialog = false
+                    sendBugReportEmail(report)
+                },
+                onCopyReport = {
+                    val report = buildDiagnosticReport(bugReportNote)
+                    copyTextToClipboard("OTG FlashTool Bug Report", report, s.bugReportCopiedMsg)
+                    showBugReportDialog = false
+                },
+                onOpenGithubIssue = {
+                    val report = buildDiagnosticReport(bugReportNote)
+                    copyTextToClipboard("OTG FlashTool Bug Report", report, s.bugReportCopiedMsg)
+                    showBugReportDialog = false
+                    openExternalUrl(GITHUB_ISSUES_URL)
+                },
+                onDismiss = { showBugReportDialog = false }
             )
         }
 
@@ -1281,6 +1482,7 @@ class MainActivity : ComponentActivity() {
 
                     1 -> AdbFastbootTab(
                         s = s,
+                        adbMode = adbModeState,
                         adbCommand = adbCommand,
                         onAdbCommandChange = { adbCommand = it },
                         adbOutput = adbOutput,
@@ -1295,6 +1497,7 @@ class MainActivity : ComponentActivity() {
                                     addLog(adbOutput.take(240))
                                 } catch (e: Exception) {
                                     addLog("ADB Shell error: ${e.message}")
+                                    adbOutput = e.message ?: "ADB Error"
                                 } finally {
                                     isBusy = false
                                 }
@@ -1310,10 +1513,170 @@ class MainActivity : ComponentActivity() {
                                     statusMessage = s.adbRebootSent(target)
                                 } catch (e: Exception) {
                                     addLog("ADB Reboot error: ${e.message}")
+                                    statusMessage = e.message ?: "ADB Reboot Error"
                                 } finally {
                                     isBusy = false
                                 }
                             }
+                        },
+                        recoveryZipFile = recoveryZipFile,
+                        onPickRecoveryZip = {
+                            recoveryDirectZipPicker.launch(
+                                arrayOf("application/zip", "application/octet-stream", "*/*")
+                            )
+                        },
+                        onDirectFlashRecoveryZip = {
+                            val adb = activeAdb ?: return@AdbFastbootTab
+                            val zipFile = recoveryZipFile ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                progressFraction = 0.01f
+                                progressLabel = "TWRP Direct Flash (${zipFile.name})"
+                                FlashForegroundService.update(
+                                    this@MainActivity,
+                                    "TWRP Flash (${zipFile.name})",
+                                    s.notifFlashKeepConnected,
+                                    1
+                                )
+                                var lastPct = -1
+                                try {
+                                    val result = withContext(Dispatchers.IO) {
+                                        adb.flashZipInCustomRecovery(
+                                            resolver = contentResolver,
+                                            uri = zipFile.uri,
+                                            fileName = zipFile.name,
+                                            fileSize = zipFile.size,
+                                            onLog = { addLog(it) },
+                                            onProgress = { sent, total ->
+                                                val frac = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
+                                                val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                                if (pct != lastPct) {
+                                                    lastPct = pct
+                                                    FlashForegroundService.update(
+                                                        this@MainActivity,
+                                                        "TWRP Flash ($pct%)",
+                                                        s.notifFlashKeepConnected,
+                                                        pct
+                                                    )
+                                                }
+                                                runOnUiThread {
+                                                    progressFraction = frac.coerceIn(0f, 1f)
+                                                    progressLabel = "${zipFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                }
+                                            }
+                                        )
+                                    }
+                                    progressFraction = 1f
+                                    adbOutput = result.ifBlank { s.twrpFlashDone(zipFile.name) }
+                                    statusMessage = s.twrpFlashDone(zipFile.name)
+                                } catch (e: Exception) {
+                                    addLog("TWRP direct flash error: ${e.message}")
+                                    statusMessage = e.message ?: "TWRP Flash Error"
+                                } finally {
+                                    FlashForegroundService.stop(this@MainActivity)
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onStartTwrpSideload = {
+                            val adb = activeAdb ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    addLog("ارسال فرمان twrp sideload به ریکاوری...")
+                                    val out = withContext(Dispatchers.IO) { adb.shell("twrp sideload") }
+                                    adbOutput = out.ifBlank { "twrp sideload sent" }
+                                } catch (e: Exception) {
+                                    addLog("twrp sideload note: ${e.message}")
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onWipeRecoveryCache = {
+                            val adb = activeAdb ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    addLog("ارسال فرمان پاک‌سازی Cache و Dalvik در ریکاوری...")
+                                    val out = withContext(Dispatchers.IO) {
+                                        adb.shell("twrp wipe cache && twrp wipe dalvik")
+                                    }
+                                    adbOutput = out.ifBlank { s.twrpWipeCacheDone }
+                                    statusMessage = s.twrpWipeCacheDone
+                                    addLog(adbOutput)
+                                } catch (e: Exception) {
+                                    addLog("Wipe error: ${e.message}")
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        adbPushFile = adbPushFile,
+                        adbPushRemotePath = adbPushRemotePath,
+                        onAdbPushRemotePathChange = { adbPushRemotePath = it },
+                        onPickAdbPushFile = { adbPushPicker.launch(arrayOf("*/*")) },
+                        onSendAdbPush = {
+                            val adb = activeAdb ?: return@AdbFastbootTab
+                            val srcFile = adbPushFile ?: return@AdbFastbootTab
+                            val remotePath = adbPushRemotePath.trim().ifBlank { "/sdcard/Download/${srcFile.name}" }
+                            scope.launch {
+                                isBusy = true
+                                progressFraction = 0.01f
+                                progressLabel = "ADB Push (${srcFile.name})"
+                                FlashForegroundService.update(
+                                    this@MainActivity,
+                                    "ADB Push (${srcFile.name})",
+                                    s.notifFlashKeepConnected,
+                                    1
+                                )
+                                var lastPct = -1
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        adb.pushUri(
+                                            resolver = contentResolver,
+                                            uri = srcFile.uri,
+                                            remotePath = remotePath,
+                                            fileSize = srcFile.size,
+                                            onLog = { addLog(it) },
+                                            onProgress = { sent, total ->
+                                                val frac = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
+                                                val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                                if (pct != lastPct) {
+                                                    lastPct = pct
+                                                    FlashForegroundService.update(
+                                                        this@MainActivity,
+                                                        "ADB Push ($pct%)",
+                                                        s.notifFlashKeepConnected,
+                                                        pct
+                                                    )
+                                                }
+                                                runOnUiThread {
+                                                    progressFraction = frac.coerceIn(0f, 1f)
+                                                    progressLabel = "${srcFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                }
+                                            }
+                                        )
+                                    }
+                                    progressFraction = 1f
+                                    statusMessage = s.adbPushDone(remotePath)
+                                } catch (e: Exception) {
+                                    addLog("ADB Push error: ${e.message}")
+                                    statusMessage = e.message ?: "ADB Push Error"
+                                } finally {
+                                    FlashForegroundService.stop(this@MainActivity)
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onPickAndInstallApk = {
+                            apkInstallPicker.launch(
+                                arrayOf(
+                                    "application/vnd.android.package-archive",
+                                    "application/octet-stream",
+                                    "*/*"
+                                )
+                            )
                         },
                         fastbootFile = fastbootFile,
                         fastbootPartition = fastbootPartition,
@@ -1465,11 +1828,21 @@ class MainActivity : ComponentActivity() {
                     )
 
                     2 -> GuideTab(s = s)
-                    3 -> LogsTab(s = s)
+                    3 -> LogsTab(
+                        s = s,
+                        onOpenBugReport = { showBugReportDialog = true }
+                    )
                     else -> SettingsAndAboutTab(
                         s = s,
                         selectedLanguage = currentLanguage,
                         onSelectLanguage = { setAppLanguage(it, markInitialChosen = true) },
+                        autoCheckUpdates = autoCheckUpdates,
+                        onAutoCheckUpdatesChange = { setAutoCheckUpdates(it) },
+                        isCheckingUpdate = isCheckingUpdate,
+                        updateCheckResult = updateCheckResult,
+                        updateCheckError = updateCheckError,
+                        onCheckUpdatesNow = { runUpdateCheck(quiet = false) },
+                        onOpenBugReport = { showBugReportDialog = true },
                         onShowDisclaimer = { showDisclaimerDialog = true },
                         onOpenRepo = { openExternalUrl(GITHUB_REPO_URL) },
                         onOpenReleases = { openExternalUrl(GITHUB_RELEASES_URL) }
@@ -1642,6 +2015,16 @@ class MainActivity : ComponentActivity() {
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val boundDriver = activeBinding?.driverProfile?.driverLabel
+                        if (connected && !boundDriver.isNullOrBlank()) {
+                            Text(
+                                text = s.usbDriverLabel(boundDriver),
+                                fontSize = 11.sp,
+                                color = Color(0xFF60A5FA),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.width(8.dp))
@@ -1677,6 +2060,7 @@ class MainActivity : ComponentActivity() {
                     HorizontalDivider(color = Color(0xFF1E293B))
                     attachedDevices.forEach { dev ->
                         val proto = NativeUsbCore.detectProtocol(dev)
+                        val driver = NativeUsbCore.describeDriver(dev)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1690,9 +2074,11 @@ class MainActivity : ComponentActivity() {
                                     color = Color(0xFFE2E8F0)
                                 )
                                 Text(
-                                    text = s.usbDetectedProto(proto.name),
+                                    text = "${s.usbDetectedProto(proto.name)} · ${driver.driverLabel}",
                                     fontSize = 11.sp,
-                                    color = Color(0xFF60A5FA)
+                                    color = Color(0xFF60A5FA),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             OutlinedButton(
@@ -2400,11 +2786,23 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun AdbFastbootTab(
         s: UiStrings,
+        adbMode: String,
         adbCommand: String,
         onAdbCommandChange: (String) -> Unit,
         adbOutput: String,
         onRunAdbShell: () -> Unit,
         onAdbReboot: (String) -> Unit,
+        recoveryZipFile: PickedFile?,
+        onPickRecoveryZip: () -> Unit,
+        onDirectFlashRecoveryZip: () -> Unit,
+        onStartTwrpSideload: () -> Unit,
+        onWipeRecoveryCache: () -> Unit,
+        adbPushFile: PickedFile?,
+        adbPushRemotePath: String,
+        onAdbPushRemotePathChange: (String) -> Unit,
+        onPickAdbPushFile: () -> Unit,
+        onSendAdbPush: () -> Unit,
+        onPickAndInstallApk: () -> Unit,
         fastbootFile: PickedFile?,
         fastbootPartition: String,
         onFastbootPartitionChange: (String) -> Unit,
@@ -2418,6 +2816,8 @@ class MainActivity : ComponentActivity() {
         onStartSideload: () -> Unit
     ) {
         val adbReady = activeAdb != null && !isBusy
+        val isSideloadMode = adbMode.equals("sideload", ignoreCase = true)
+        val isRecoveryMode = adbMode.equals("recovery", ignoreCase = true)
         val fbReady = activeFastboot != null && !isBusy
 
         Column(
@@ -2436,13 +2836,43 @@ class MainActivity : ComponentActivity() {
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(text = s.adbCardTitle, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+
+                    if (adbMode.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    color = if (isSideloadMode) Color(0xFF451A03) else Color(0xFF0B253A),
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = s.adbModeBadge(adbMode),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isSideloadMode) Color(0xFFFCD34D) else Color(0xFF38BDF8)
+                            )
+                        }
+                    }
+
+                    if (isSideloadMode) {
+                        Text(
+                            text = s.adbSideloadModeHint,
+                            fontSize = 11.sp,
+                            color = Color(0xFFFBBF24),
+                            lineHeight = 16.sp
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Button(
                             onClick = { onAdbReboot("download") },
-                            enabled = adbReady,
+                            enabled = adbReady && !isSideloadMode,
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -2450,7 +2880,7 @@ class MainActivity : ComponentActivity() {
                         }
                         OutlinedButton(
                             onClick = { onAdbReboot("bootloader") },
-                            enabled = adbReady,
+                            enabled = adbReady && !isSideloadMode,
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -2458,7 +2888,7 @@ class MainActivity : ComponentActivity() {
                         }
                         OutlinedButton(
                             onClick = { onAdbReboot("recovery") },
-                            enabled = adbReady,
+                            enabled = adbReady && !isSideloadMode,
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -2476,7 +2906,7 @@ class MainActivity : ComponentActivity() {
 
                     Button(
                         onClick = onRunAdbShell,
-                        enabled = adbReady && adbCommand.isNotBlank(),
+                        enabled = adbReady && !isSideloadMode && adbCommand.isNotBlank(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(s.adbRunShellBtn)
@@ -2496,6 +2926,146 @@ class MainActivity : ComponentActivity() {
                                 color = Color(0xFF34D399)
                             )
                         }
+                    }
+                }
+            }
+
+            // Custom Recovery (TWRP / OrangeFox) Direct Flash & ADB File Push Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF3B82F6).copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.UploadFile,
+                            contentDescription = null,
+                            tint = Color(0xFF60A5FA),
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Text(
+                            text = s.twrpCardTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = Color.White
+                        )
+                    }
+
+                    Text(
+                        text = s.twrpCardDesc,
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                        lineHeight = 17.sp
+                    )
+
+                    OutlinedButton(
+                        onClick = onPickRecoveryZip,
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = recoveryZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.twrpPickZipBtn,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Button(
+                        onClick = onDirectFlashRecoveryZip,
+                        enabled = adbReady && !isSideloadMode && recoveryZipFile != null,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.twrpDirectFlashBtn, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onStartTwrpSideload,
+                            enabled = adbReady && !isSideloadMode,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.twrpStartSideloadBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onWipeRecoveryCache,
+                            enabled = adbReady && !isSideloadMode,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.twrpWipeCacheBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    HorizontalDivider(color = Color(0xFF1F2937))
+
+                    Text(
+                        text = s.adbPushTitle,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = Color(0xFF93C5FD)
+                    )
+
+                    OutlinedButton(
+                        onClick = onPickAdbPushFile,
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = adbPushFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.adbPushPickBtn,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = adbPushRemotePath,
+                        onValueChange = onAdbPushRemotePathChange,
+                        label = { Text(s.adbPushPathLabel, fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Button(
+                        onClick = onSendAdbPush,
+                        enabled = adbReady && !isSideloadMode && adbPushFile != null && adbPushRemotePath.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.adbPushSendBtn, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    OutlinedButton(
+                        onClick = onPickAndInstallApk,
+                        enabled = adbReady && !isSideloadMode && !isRecoveryMode,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.adbInstallApkBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -2950,7 +3520,10 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun LogsTab(s: UiStrings) {
+    private fun LogsTab(
+        s: UiStrings,
+        onOpenBugReport: () -> Unit
+    ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -2960,27 +3533,41 @@ class MainActivity : ComponentActivity() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(s.logsTitle(logs.size), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(
+                    text = s.logsTitle(logs.size),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.width(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
+                        onClick = onOpenBugReport,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(15.dp), tint = Color(0xFFFBBF24))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(s.bugReportBtn, fontSize = 11.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
                         onClick = {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("OTG FlashTool Logs", logs.joinToString("\n")))
-                            statusMessage = s.logsCopiedMsg
+                            copyTextToClipboard("OTG FlashTool Logs", logs.joinToString("\n"), s.logsCopiedMsg)
                         },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(s.copyBtn, fontSize = 12.sp)
+                        Text(s.copyBtn, fontSize = 11.sp)
                     }
                     OutlinedButton(
                         onClick = { logs.clear() },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(s.clearBtn, fontSize = 12.sp)
+                        Text(s.clearBtn, fontSize = 11.sp)
                     }
                 }
             }
@@ -3006,10 +3593,94 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun BugReportDialog(
+        s: UiStrings,
+        userNote: String,
+        onUserNoteChange: (String) -> Unit,
+        onSendEmail: () -> Unit,
+        onCopyReport: () -> Unit,
+        onOpenGithubIssue: () -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = Color(0xFF111827),
+            titleContentColor = Color.White,
+            textContentColor = Color(0xFFCBD5E1),
+            icon = {
+                Icon(
+                    Icons.Default.BugReport,
+                    contentDescription = null,
+                    tint = Color(0xFFFBBF24),
+                    modifier = Modifier.size(30.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = s.bugReportDialogTitle,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = userNote,
+                        onValueChange = onUserNoteChange,
+                        label = { Text(s.bugReportDescLabel, fontSize = 11.sp) },
+                        placeholder = { Text(s.bugReportDescHint, fontSize = 11.sp) },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = onCopyReport,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.bugReportCopyBtn, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenGithubIssue,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.bugReportGithubBtn, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onSendEmail,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
+                ) {
+                    Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(s.bugReportSendEmailBtn, fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = onDismiss) {
+                    Text(s.closeBtn, fontSize = 12.sp)
+                }
+            }
+        )
+    }
+
+    @Composable
     private fun SettingsAndAboutTab(
         s: UiStrings,
         selectedLanguage: AppLanguage,
         onSelectLanguage: (AppLanguage) -> Unit,
+        autoCheckUpdates: Boolean,
+        onAutoCheckUpdatesChange: (Boolean) -> Unit,
+        isCheckingUpdate: Boolean,
+        updateCheckResult: UpdateCheckResult?,
+        updateCheckError: String?,
+        onCheckUpdatesNow: () -> Unit,
+        onOpenBugReport: () -> Unit,
         onShowDisclaimer: () -> Unit,
         onOpenRepo: () -> Unit,
         onOpenReleases: () -> Unit
@@ -3091,6 +3762,130 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Non-Intrusive Update Checker Card (NO forced dialogs or blocking popups)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        if (updateCheckResult?.isUpdateAvailable == true) Color(0xFF10B981).copy(alpha = 0.65f) else Color(0xFF1E293B),
+                        RoundedCornerShape(16.dp)
+                    )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (updateCheckResult?.isUpdateAvailable == true) Icons.Default.SystemUpdate else Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = if (updateCheckResult?.isUpdateAvailable == true) Color(0xFF34D399) else Color(0xFF60A5FA),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = s.updateCardTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = Color.White
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = s.updateAutoCheckLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFFE2E8F0)
+                            )
+                            Text(
+                                text = s.updateAutoCheckHint,
+                                fontSize = 10.sp,
+                                color = Color(0xFF94A3B8),
+                                lineHeight = 14.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(checked = autoCheckUpdates, onCheckedChange = onAutoCheckUpdatesChange)
+                    }
+
+                    if (isCheckingUpdate) {
+                        Text(
+                            text = s.updateCheckingMsg,
+                            fontSize = 12.sp,
+                            color = Color(0xFF60A5FA)
+                        )
+                    } else if (updateCheckError != null) {
+                        Text(
+                            text = s.updateCheckFailedMsg(updateCheckError),
+                            fontSize = 12.sp,
+                            color = Color(0xFFFCA5A5)
+                        )
+                    } else if (updateCheckResult != null) {
+                        if (updateCheckResult.isUpdateAvailable) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF064E3B).copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                    .padding(10.dp)
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = s.updateAvailableMsg(updateCheckResult.latestTag),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF34D399)
+                                    )
+                                    Button(
+                                        onClick = { openExternalUrl(updateCheckResult.releaseUrl) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(s.updateOpenReleaseBtn, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = s.updateUpToDateMsg(APP_VERSION_LABEL),
+                                fontSize = 12.sp,
+                                color = Color(0xFF34D399),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onCheckUpdatesNow,
+                        enabled = !isCheckingUpdate,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.updateCheckBtn, fontSize = 12.sp)
+                    }
+
+                    Text(
+                        text = s.updateMarketNote,
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
             // About Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
@@ -3148,7 +3943,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Social Media & Community Card
+            // Social Media & Community Card + Bug Report trigger
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
                 shape = RoundedCornerShape(16.dp),
@@ -3249,15 +4044,22 @@ class MainActivity : ComponentActivity() {
                         }
                         OutlinedButton(
                             onClick = {
-                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("Developer Email", DEVELOPER_EMAIL))
-                                statusMessage = s.contactEmailCopied
-                                addLog("${s.contactEmailCopied}: $DEVELOPER_EMAIL")
+                                copyTextToClipboard("Developer Email", DEVELOPER_EMAIL, s.contactEmailCopied)
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                         }
+                    }
+
+                    Button(
+                        onClick = onOpenBugReport,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.bugReportDialogTitle, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

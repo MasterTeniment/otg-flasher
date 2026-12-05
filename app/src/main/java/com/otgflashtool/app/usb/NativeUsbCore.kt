@@ -12,14 +12,92 @@ enum class DetectedProtocol {
     DOWNLOAD_MODE,
     ADB,
     FASTBOOT,
+    EDL_9008,
+    MTK_BROM,
     MTP_ONLY,
     UNKNOWN
+}
+
+data class UsbDriverProfile(
+    val vendorName: String,
+    val driverLabel: String
+)
+
+object UsbDriverRegistry {
+    private val VENDOR_NAMES = mapOf(
+        0x04E8 to "Samsung",
+        0x18D1 to "Google / AOSP",
+        0x05C6 to "Qualcomm",
+        0x0E8D to "MediaTek (MTK)",
+        0x1782 to "Unisoc / Spreadtrum",
+        0x2717 to "Xiaomi / Redmi / Poco",
+        0x2A70 to "OnePlus",
+        0x22D9 to "Oppo / Realme",
+        0x2D95 to "Vivo / iQOO",
+        0x12D1 to "Huawei / Honor",
+        0x22B8 to "Motorola",
+        0x0FCE to "Sony Xperia",
+        0x1004 to "LG Electronics",
+        0x0BB4 to "HTC",
+        0x0B05 to "ASUS / ROG",
+        0x17EF to "Lenovo",
+        0x19D2 to "ZTE / Nubia",
+        0x0489 to "Nokia / Foxconn",
+        0x2E04 to "HMD / Nokia",
+        0x2B0E to "Nothing",
+        0x2AE5 to "Fairphone",
+        0x2A45 to "Meizu",
+        0x2E17 to "Essential",
+        0x2207 to "Rockchip",
+        0x1F3A to "Allwinner",
+        0x0955 to "NVIDIA",
+        0x8087 to "Intel Android",
+        0x1D6B to "Linux USB Gadget"
+    )
+
+    fun identify(device: UsbDevice, protocol: DetectedProtocol): UsbDriverProfile {
+        val vid = device.vendorId
+        val pid = device.productId
+        val vendor = VENDOR_NAMES[vid] ?: "Android USB"
+
+        val label = when {
+            vid == 0x04E8 && pid in setOf(0x685D, 0x6601, 0x68C3, 0x68A9, 0x685E) ->
+                "Samsung Download Mode / CDC-ACM"
+            vid == 0x04E8 && protocol == DetectedProtocol.ADB ->
+                "Samsung Composite ADB / Recovery"
+            vid == 0x18D1 && pid == 0xD001 ->
+                "Google / TWRP ADB Sideload Driver"
+            vid == 0x18D1 && pid == 0xD00D ->
+                "Google Fastboot / Bootloader Driver"
+            vid == 0x18D1 && protocol == DetectedProtocol.ADB ->
+                "Google / AOSP ADB & Recovery Driver"
+            vid == 0x05C6 && pid == 0x9008 ->
+                "Qualcomm HS-USB QDLoader 9008 (EDL)"
+            vid == 0x05C6 && protocol == DetectedProtocol.ADB ->
+                "Qualcomm Composite ADB Driver"
+            vid == 0x0E8D && pid in setOf(0x0003, 0x2000, 0x2001) ->
+                "MediaTek Preloader / BROM / DA VCOM"
+            vid == 0x0E8D && protocol == DetectedProtocol.ADB ->
+                "MediaTek Composite ADB Driver"
+            protocol == DetectedProtocol.ADB ->
+                "$vendor ADB Interface Driver"
+            protocol == DetectedProtocol.FASTBOOT ->
+                "$vendor Fastboot Bootloader Driver"
+            protocol == DetectedProtocol.DOWNLOAD_MODE ->
+                "$vendor Download Mode Driver"
+            protocol == DetectedProtocol.MTP_ONLY ->
+                "$vendor MTP / PTP (USB Debugging Disabled)"
+            else -> "$vendor USB Device"
+        }
+        return UsbDriverProfile(vendorName = vendor, driverLabel = label)
+    }
 }
 
 data class UsbBinding(
     val device: UsbDevice,
     val connection: UsbDeviceConnection,
     val protocol: DetectedProtocol,
+    val driverProfile: UsbDriverProfile,
     val dataInterface: UsbInterface,
     var controlInterface: UsbInterface?,
     val epIn: UsbEndpoint,
@@ -93,7 +171,8 @@ data class UsbBinding(
 
 object NativeUsbCore {
     const val TARGET_VENDOR_ID = 0x04E8
-    private val DOWNLOAD_MODE_PIDS = setOf(0x685D, 0x6601, 0x68C3, 0x68A9, 0x685E, 0x6860)
+    private val DOWNLOAD_MODE_PIDS = setOf(0x685D, 0x6601, 0x68C3, 0x68A9, 0x685E)
+    private val MTK_PRELOADER_PIDS = setOf(0x0003, 0x2000, 0x2001)
 
     private const val ADB_CLASS = 0xFF
     private const val ADB_SUBCLASS = 0x42
@@ -132,13 +211,18 @@ object NativeUsbCore {
 
         return when {
             hasFastboot -> DetectedProtocol.FASTBOOT
-            isDownloadPid && !hasMtp -> DetectedProtocol.DOWNLOAD_MODE
-            isDownloadVendor && hasCdc && !hasAdb && !hasMtp -> DetectedProtocol.DOWNLOAD_MODE
+            isDownloadPid && !hasMtp && !hasAdb -> DetectedProtocol.DOWNLOAD_MODE
             hasAdb -> DetectedProtocol.ADB
-            isDownloadVendor && hasCdc -> DetectedProtocol.DOWNLOAD_MODE
+            isDownloadVendor && hasCdc && !hasMtp -> DetectedProtocol.DOWNLOAD_MODE
+            device.vendorId == 0x05C6 && device.productId == 0x9008 -> DetectedProtocol.EDL_9008
+            device.vendorId == 0x0E8D && device.productId in MTK_PRELOADER_PIDS -> DetectedProtocol.MTK_BROM
             hasMtp -> DetectedProtocol.MTP_ONLY
             else -> DetectedProtocol.UNKNOWN
         }
+    }
+
+    fun describeDriver(device: UsbDevice): UsbDriverProfile {
+        return UsbDriverRegistry.identify(device, detectProtocol(device))
     }
 
     fun describeDevice(device: UsbDevice): String {
@@ -154,9 +238,8 @@ object NativeUsbCore {
 
     /**
      * Opens the external USB device via official Android UsbManager (No Root required),
-     * sets configuration cleanly for legacy Android 8.1 hosts (e.g. SM-G610F) and legacy targets
-     * (e.g. GT-N7100), force-claims interfaces, clears endpoint halts, initializes CDC-ACM,
-     * and drains stale RX bytes before protocol handshake.
+     * sets configuration cleanly for legacy hosts and targets, force-claims interfaces,
+     * clears endpoint halts across Download Mode, ADB, and Fastboot, and drains stale RX bytes.
      */
     fun bindDevice(
         usbManager: UsbManager,
@@ -164,20 +247,27 @@ object NativeUsbCore {
         onLog: (String) -> Unit
     ): UsbBinding {
         val protocol = detectProtocol(device)
-        onLog("تشخیص خودکار هسته USB: $protocol — ${describeDevice(device)} (Interfaces=${device.interfaceCount})")
+        val profile = UsbDriverRegistry.identify(device, protocol)
+        onLog("تشخیص خودکار هسته USB: $protocol [${profile.driverLabel}] — ${describeDevice(device)} (Interfaces=${device.interfaceCount})")
 
         if (protocol == DetectedProtocol.MTP_ONLY) {
             throw IllegalStateException(
-                "کابل OTG سالم است و گوشی شناسایی شد، اما فقط در حالت MTP است. گوشی مقصد را وارد Download Mode یا Fastboot کنید یا USB Debugging را روشن نمایید."
+                "کابل OTG سالم است و گوشی (${profile.vendorName}) شناسایی شد، اما فقط در حالت MTP است. گوشی مقصد را وارد Download Mode / Fastboot کنید یا USB Debugging را روشن نمایید."
+            )
+        }
+        if (protocol == DetectedProtocol.EDL_9008) {
+            throw IllegalStateException(
+                "دستگاه در حالت Qualcomm EDL 9008 شناسایی شد. برای فلش OTG از Download Mode (سامسونگ)، Fastboot یا ADB/TWRP استفاده کنید."
+            )
+        }
+        if (protocol == DetectedProtocol.MTK_BROM) {
+            throw IllegalStateException(
+                "دستگاه در حالت MediaTek BROM/Preloader شناسایی شد. برای فلش از این اپلیکیشن وارد Fastboot یا Recovery/ADB شوید."
             )
         }
 
         val conn = usbManager.openDevice(device)
             ?: throw IllegalStateException("دسترسی به پورت USB صادر نشد. مجوز USB را تایید کنید.")
-
-        // IMPORTANT: Do NOT call conn.setConfiguration(0) on an already-configured device!
-        // Android's kernel already selects configuration 1 on plug-in; sending a second SET_CONFIGURATION
-        // freezes Exynos S-Boot bootloaders (e.g. GT-N7100, SM-A510FD on Gadget Serial 0x04E8:0x685D).
 
         var ctrlIface: UsbInterface? = null
         var dataIface: UsbInterface? = null
@@ -217,7 +307,7 @@ object NativeUsbCore {
             }
         }
 
-        // Fallback: any interface with Bulk IN + Bulk OUT (important for legacy GT-N7100 / composite descriptors)
+        // Fallback: any interface with Bulk IN + Bulk OUT (important for composite descriptors)
         if (dataIface == null) {
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)
@@ -236,7 +326,6 @@ object NativeUsbCore {
             throw IllegalStateException("کانال Bulk IN/OUT روی دستگاه یافت نشد.")
         }
 
-        // Claim data interface first (detaches kernel cdc_acm driver cleanly — exact Heimdall BridgeManager order)
         if (!conn.claimInterface(dataIface, true)) {
             conn.close()
             throw IllegalStateException("تصاحب اینترفیس داده #${dataIface.id} ناموفق بود.")
@@ -246,26 +335,32 @@ object NativeUsbCore {
             device = device,
             connection = conn,
             protocol = protocol,
+            driverProfile = profile,
             dataInterface = dataIface,
             controlInterface = ctrlIface,
             epIn = epIn,
             epOut = epOut
         )
 
-        // Exact Heimdall BridgeManager::SetupDeviceInterface() for Download Mode:
-        // Call SET_INTERFACE(dataIface) (libusb_set_interface_alt_setting) WITHOUT sending CDC DTR/RTS first!
-        // Legacy Exynos 4412 S-Boot (GT-N7100) stalls when DTR/RTS (0x21, 0x22) is sent before handshake,
-        // whereas SET_INTERFACE cleanly arms S3C-HSOTG endpoints and syncs DATA0/DATA1 toggles on both sides.
         if (protocol == DetectedProtocol.DOWNLOAD_MODE) {
+            // Exact Heimdall BridgeManager::SetupDeviceInterface() for Download Mode without premature DTR/RTS
             binding.resetDataInterface(onLog)
             try {
                 Thread.sleep(80)
             } catch (_: InterruptedException) {
             }
+        } else if (protocol == DetectedProtocol.ADB || protocol == DetectedProtocol.FASTBOOT) {
+            // Ensure clean DATA0/DATA1 endpoints and flush any leftover packets from previous recovery/sideload sessions
+            binding.clearEndpointHalts()
+            binding.drainStaleRx(maxPackets = 8)
+            try {
+                Thread.sleep(50)
+            } catch (_: InterruptedException) {
+            }
         }
 
         onLog(
-            "اتصال سخت‌افزاری برقرار شد: Interface #${dataIface.id} · OUT=0x%02X · IN=0x%02X (%dB)"
+            "اتصال سخت‌افزاری برقرار شد: ${profile.driverLabel} · Interface #${dataIface.id} · OUT=0x%02X · IN=0x%02X (%dB)"
                 .format(epOut.address, epIn.address, epIn.maxPacketSize)
         )
 

@@ -5,17 +5,23 @@ import android.net.Uri
 import android.util.Base64
 import com.otgflashtool.app.usb.UsbBinding
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileInputStream
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.interfaces.RSAPrivateKey
 import java.security.interfaces.RSAPublicKey
-import kotlin.math.ceil
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
 import kotlin.math.min
 
-class AdbProtocol(private val binding: UsbBinding) {
+class AdbProtocol(
+    private val binding: UsbBinding,
+    private val keyStoreDir: File? = null
+) {
     companion object {
         private const val A_CNXN = 0x4E584E43
         private const val A_AUTH = 0x48545541
@@ -31,12 +37,21 @@ class AdbProtocol(private val binding: UsbBinding) {
         private const val VERSION = 0x01000001
         private const val MAX_DATA = 256 * 1024
         private const val ANDROID_USBFS_MAX_CHUNK = 16384
+        private const val SYNC_MAX_DATA = 65536
     }
 
     private data class Packet(val cmd: Int, val arg0: Int, val arg1: Int, val payload: ByteArray)
 
     private var localIdCounter = 1
     private var remoteMaxData = 4096
+    private val rxQueue = ArrayDeque<Byte>()
+    private val usbIoLock = Any()
+
+    var banner: String = ""
+        private set
+
+    var adbMode: String = "unknown"
+        private set
 
     private fun checksum(data: ByteArray): Int {
         var sum = 0
@@ -59,25 +74,35 @@ class AdbProtocol(private val binding: UsbBinding) {
         var sent = 0
         while (sent < payload.size) {
             val slice = min(ANDROID_USBFS_MAX_CHUNK, payload.size - sent)
-            val pOut = binding.connection.bulkTransfer(binding.epOut, payload, sent, slice, 10000)
+            val pOut = binding.connection.bulkTransfer(binding.epOut, payload, sent, slice, 15000)
             if (pOut <= 0) throw IllegalStateException("خطای ارسال داده ADB ($pOut در بایت $sent/${payload.size})")
             sent += pOut
         }
     }
 
+    /**
+     * Buffered exact reader: any surplus bytes returned by bulkTransfer are preserved
+     * in [rxQueue] so consecutive ADB headers/payloads are never dropped or desynchronized.
+     */
     private fun readExact(length: Int, timeoutMs: Int): ByteArray {
-        val unit = maxOf(64, binding.epIn.maxPacketSize)
         val out = ByteArray(length)
         var got = 0
+        while (got < length && rxQueue.isNotEmpty()) {
+            out[got++] = rxQueue.removeFirst()
+        }
+        val readUnit = maxOf(binding.epIn.maxPacketSize, 16384)
         while (got < length) {
-            val remain = length - got
-            val req = ceil(remain.toDouble() / unit).toInt() * unit
-            val tmp = ByteArray(req)
+            val tmp = ByteArray(readUnit)
             val n = binding.connection.bulkTransfer(binding.epIn, tmp, tmp.size, timeoutMs)
-            if (n <= 0) throw IllegalStateException("Timeout دریافت پاسخ ADB ($n)")
-            val copy = min(n, remain)
+            if (n < 0) throw IllegalStateException("Timeout دریافت پاسخ ADB ($n)")
+            if (n == 0) continue
+            val need = length - got
+            val copy = min(n, need)
             System.arraycopy(tmp, 0, out, got, copy)
             got += copy
+            for (i in copy until n) {
+                rxQueue.addLast(tmp[i])
+            }
         }
         return out
     }
@@ -87,9 +112,37 @@ class AdbProtocol(private val binding: UsbBinding) {
         val cmd = header.getInt(0)
         val arg0 = header.getInt(4)
         val arg1 = header.getInt(8)
-        val len = header.getInt(12)
+        val len = header.getInt(12).coerceIn(0, MAX_DATA * 4)
         val payload = if (len > 0) readExact(len, timeoutMs) else ByteArray(0)
         return Packet(cmd, arg0, arg1, payload)
+    }
+
+    private fun loadOrCreateKeyPair(): Pair<RSAPublicKey, RSAPrivateKey> {
+        if (keyStoreDir != null) {
+            val privFile = File(keyStoreDir, "adbkey.pk8")
+            val pubFile = File(keyStoreDir, "adbkey.x509")
+            if (privFile.exists() && pubFile.exists()) {
+                val loaded = runCatching {
+                    val kf = KeyFactory.getInstance("RSA")
+                    val priv = kf.generatePrivate(PKCS8EncodedKeySpec(privFile.readBytes())) as RSAPrivateKey
+                    val pub = kf.generatePublic(X509EncodedKeySpec(pubFile.readBytes())) as RSAPublicKey
+                    pub to priv
+                }.getOrNull()
+                if (loaded != null) return loaded
+            }
+        }
+        val kpg = KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048)
+        val pair = kpg.generateKeyPair()
+        val pub = pair.public as RSAPublicKey
+        val priv = pair.private as RSAPrivateKey
+        if (keyStoreDir != null) {
+            runCatching {
+                File(keyStoreDir, "adbkey.pk8").writeBytes(priv.encoded)
+                File(keyStoreDir, "adbkey.x509").writeBytes(pub.encoded)
+            }
+        }
+        return pub to priv
     }
 
     private fun buildAndroidPublicKey(pub: RSAPublicKey): ByteArray {
@@ -147,24 +200,23 @@ class AdbProtocol(private val binding: UsbBinding) {
         return out
     }
 
-    fun connectAndAuth(onLog: (String) -> Unit): String {
-        val kpg = KeyPairGenerator.getInstance("RSA")
-        kpg.initialize(2048)
-        val pair = kpg.generateKeyPair()
-        val pub = pair.public as RSAPublicKey
-        val priv = pair.private as RSAPrivateKey
+    fun connectAndAuth(onLog: (String) -> Unit): String = synchronized(usbIoLock) {
+        rxQueue.clear()
+        val (pub, priv) = loadOrCreateKeyPair()
 
         onLog("ارسال CNXN به adbd گوشی مقصد...")
         sendPacket(A_CNXN, VERSION, MAX_DATA, "host::features=cmd,shell_v2\u0000".toByteArray(Charsets.US_ASCII))
 
         var sentSig = false
-        for (i in 0 until 6) {
+        for (i in 0 until 8) {
             val pkt = readPacket(if (sentSig) 45000 else 12000)
             if (pkt.cmd == A_CNXN) {
                 remoteMaxData = if (pkt.arg1 > 0) maxOf(4096, min(pkt.arg1, MAX_DATA)) else 4096
-                val banner = String(pkt.payload, Charsets.UTF_8).trimEnd('\u0000')
-                onLog("اتصال ADB برقرار شد (maxdata=$remoteMaxData): $banner")
-                return banner
+                val rawBanner = String(pkt.payload, Charsets.UTF_8).trimEnd('\u0000')
+                banner = rawBanner
+                adbMode = rawBanner.substringBefore("::", "device").lowercase().ifBlank { "device" }
+                onLog("اتصال ADB برقرار شد (حالت=$adbMode · maxdata=$remoteMaxData): $rawBanner")
+                return rawBanner
             }
             if (pkt.cmd == A_AUTH && pkt.arg0 == AUTH_TOKEN) {
                 if (!sentSig) {
@@ -179,32 +231,249 @@ class AdbProtocol(private val binding: UsbBinding) {
         throw IllegalStateException("احراز هویت ADB تایید نشد.")
     }
 
-    fun shell(command: String): String {
+    fun shell(command: String, timeoutMs: Int = 30000): String = synchronized(usbIoLock) {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("گوشی در حالت «ADB Sideload» است و دستور Shell نمی‌پذیرد؛ از بخش «ارسال و فلش (ADB Sideload)» استفاده کنید یا Sideload را در ریکاوری لغو کنید.")
+        }
         val localId = localIdCounter++
         sendPacket(A_OPEN, localId, 0, "shell:$command\u0000".toByteArray(Charsets.UTF_8))
+
         val out = ByteArrayOutputStream()
+        var remoteId = 0
+        var streamOpened = false
+
         while (true) {
-            val pkt = readPacket(20000)
-            if (pkt.cmd == A_WRTE && pkt.arg1 == localId) {
-                out.write(pkt.payload)
-                sendPacket(A_OKAY, localId, pkt.arg0)
-            } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
-                sendPacket(A_CLSE, localId, pkt.arg0)
-                break
+            val pkt = readPacket(timeoutMs)
+            if (pkt.arg1 != localId) continue
+            when (pkt.cmd) {
+                A_OKAY -> {
+                    streamOpened = true
+                    remoteId = pkt.arg0
+                }
+                A_WRTE -> {
+                    out.write(pkt.payload)
+                    val ackDest = if (pkt.arg0 != 0) pkt.arg0 else remoteId
+                    sendPacket(A_OKAY, localId, ackDest)
+                }
+                A_CLSE -> {
+                    val ackDest = if (pkt.arg0 != 0) pkt.arg0 else remoteId
+                    if (ackDest != 0) {
+                        runCatching { sendPacket(A_CLSE, localId, ackDest) }
+                    }
+                    if (!streamOpened && out.size() == 0) {
+                        throw IllegalStateException("سرویس Shell توسط adbd بسته شد (مطمئن شوید گوشی در صفحه اصلی TWRP یا سیستم است، نه داخل صفحه ADB Sideload).")
+                    }
+                    break
+                }
             }
         }
         return out.toString("UTF-8")
     }
 
-    fun reboot(target: String) {
+    fun reboot(target: String) = synchronized(usbIoLock) {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در صفحه ADB Sideload امکان اجرای دستور Reboot نیست؛ ابتدا در TWRP دکمه Cancel Sideload را بزنید.")
+        }
         val localId = localIdCounter++
         sendPacket(A_OPEN, localId, 0, "reboot:$target\u0000".toByteArray(Charsets.US_ASCII))
+        // Drain A_OKAY / A_CLSE so leftover ACK packets never desynchronize subsequent ADB operations
+        runCatching {
+            val ack = readPacket(2500)
+            if (ack.cmd == A_OKAY && ack.arg1 == localId && ack.arg0 != 0) {
+                sendPacket(A_CLSE, localId, ack.arg0)
+            }
+        }
     }
 
     /**
-     * Sends a flashable .zip (e.g. Magisk-.zip or OTA/ROM .zip) to a target device in
-     * Recovery ADB Sideload mode using AOSP sideload-host:<file_size>:<block_size> (ADB >= 1.0.32)
-     * with automatic fallback to legacy streaming sideload:<file_size> for pre-1.0.32 recoveries.
+     * Pushes any file URI to [remotePath] via the standard ADB `sync:` protocol (SEND/DATA/DONE).
+     * Works seamlessly in Custom Recovery (TWRP / OrangeFox -> `/sdcard/...` or `/tmp/...`) and booted Android.
+     */
+    fun pushUri(
+        resolver: ContentResolver,
+        uri: Uri,
+        remotePath: String,
+        fileSize: Long,
+        onLog: (String) -> Unit,
+        onProgress: (sent: Long, total: Long) -> Unit
+    ) = synchronized(usbIoLock) {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در حالت ADB Sideload امکان ارسال مستقیم فایل (ADB Push) وجود ندارد؛ از دکمه Sideload استفاده کنید یا به منوی اصلی TWRP برگردید.")
+        }
+        val localId = localIdCounter++
+        onLog("باز کردن کانال ADB Sync برای ارسال به $remotePath...")
+        sendPacket(A_OPEN, localId, 0, "sync:\u0000".toByteArray(Charsets.US_ASCII))
+
+        var remoteId = 0
+        while (true) {
+            val pkt = readPacket(15000)
+            if (pkt.arg1 != localId) continue
+            if (pkt.cmd == A_OKAY) {
+                remoteId = pkt.arg0
+                break
+            }
+            if (pkt.cmd == A_CLSE) {
+                runCatching { sendPacket(A_CLSE, localId, pkt.arg0) }
+                throw IllegalStateException("سرویس sync توسط ریکاوری/گوشی رد شد.")
+            }
+        }
+
+        val syncStream = ByteArrayOutputStream()
+        val syncIn = ArrayDeque<Byte>()
+        val wrteLimit = maxOf(4096, min(remoteMaxData, SYNC_MAX_DATA))
+
+        fun sendSyncPayload(data: ByteArray) {
+            var pos = 0
+            while (pos < data.size) {
+                val len = min(wrteLimit, data.size - pos)
+                val part = if (pos == 0 && len == data.size) data else data.copyOfRange(pos, pos + len)
+                sendPacket(A_WRTE, localId, remoteId, part)
+                while (true) {
+                    val ack = readPacket(30000)
+                    if (ack.arg1 != localId) continue
+                    if (ack.cmd == A_OKAY) break
+                    if (ack.cmd == A_WRTE) {
+                        for (b in ack.payload) syncIn.addLast(b)
+                        sendPacket(A_OKAY, localId, remoteId)
+                    } else if (ack.cmd == A_CLSE) {
+                        throw IllegalStateException("کانال ADB Sync حین انتقال بسته شد.")
+                    }
+                }
+                pos += len
+            }
+        }
+
+        fun readSyncExact(count: Int, timeoutMs: Int = 30000): ByteArray {
+            val out = ByteArray(count)
+            var got = 0
+            while (got < count && syncIn.isNotEmpty()) {
+                out[got++] = syncIn.removeFirst()
+            }
+            while (got < count) {
+                val pkt = readPacket(timeoutMs)
+                if (pkt.arg1 != localId) continue
+                when (pkt.cmd) {
+                    A_WRTE -> {
+                        for (b in pkt.payload) syncIn.addLast(b)
+                        sendPacket(A_OKAY, localId, remoteId)
+                        while (got < count && syncIn.isNotEmpty()) {
+                            out[got++] = syncIn.removeFirst()
+                        }
+                    }
+                    A_CLSE -> throw IllegalStateException("پایان غیرمنتظره کانال ADB Sync.")
+                }
+            }
+            return out
+        }
+
+        try {
+            // SEND + len + "<remotePath>,0644"
+            val specBytes = "$remotePath,33188".toByteArray(Charsets.UTF_8) // 0100644 (regular file 0644)
+            syncStream.reset()
+            syncStream.write("SEND".toByteArray(Charsets.US_ASCII))
+            syncStream.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(specBytes.size).array())
+            syncStream.write(specBytes)
+
+            val buf = ByteArray(SYNC_MAX_DATA)
+            var sentTotal = 0L
+            resolver.openInputStream(uri)?.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    val chunkHeader = ByteArray(8)
+                    chunkHeader[0] = 'D'.code.toByte()
+                    chunkHeader[1] = 'A'.code.toByte()
+                    chunkHeader[2] = 'T'.code.toByte()
+                    chunkHeader[3] = 'A'.code.toByte()
+                    ByteBuffer.wrap(chunkHeader, 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(n)
+
+                    syncStream.write(chunkHeader)
+                    syncStream.write(buf, 0, n)
+
+                    if (syncStream.size() >= wrteLimit) {
+                        sendSyncPayload(syncStream.toByteArray())
+                        syncStream.reset()
+                    }
+                    sentTotal += n
+                    onProgress(min(sentTotal, maxOf(fileSize, sentTotal)), maxOf(fileSize, sentTotal))
+                }
+            } ?: throw IllegalStateException("امکان باز کردن فایل محلی برای ارسال وجود ندارد.")
+
+            val mtimeSec = (System.currentTimeMillis() / 1000L).toInt()
+            syncStream.write("DONE".toByteArray(Charsets.US_ASCII))
+            syncStream.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(mtimeSec).array())
+            sendSyncPayload(syncStream.toByteArray())
+
+            val statusBytes = readSyncExact(8, timeoutMs = 45000)
+            val statusId = String(statusBytes, 0, 4, Charsets.US_ASCII)
+            val statusArg = ByteBuffer.wrap(statusBytes, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt()
+            if (statusId == "FAIL") {
+                val errMsg = if (statusArg > 0) String(readSyncExact(statusArg), Charsets.UTF_8) else "Sync FAIL"
+                throw IllegalStateException("خطای ذخیره فایل در $remotePath: $errMsg")
+            }
+            if (statusId != "OKAY") {
+                throw IllegalStateException("پاسخ نامعتبر از ADB Sync: $statusId")
+            }
+            sendSyncPayload(
+                byteArrayOf(
+                    'Q'.code.toByte(), 'U'.code.toByte(), 'I'.code.toByte(), 'T'.code.toByte(),
+                    0, 0, 0, 0
+                )
+            )
+            onProgress(maxOf(fileSize, sentTotal), maxOf(fileSize, sentTotal))
+            onLog("فایل با موفقیت در $remotePath ذخیره شد ✅")
+        } finally {
+            runCatching { sendPacket(A_CLSE, localId, remoteId) }
+        }
+    }
+
+    /**
+     * Custom Recovery (TWRP / OrangeFox / SHRP) 1-click flash:
+     * 1. Pushes the .zip directly into /tmp/ or /sdcard/OTG_Flash/ via ADB Sync.
+     * 2. Executes `twrp install <path>` directly without requiring the user to open ADB Sideload!
+     */
+    fun flashZipInCustomRecovery(
+        resolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        fileSize: Long,
+        onLog: (String) -> Unit,
+        onProgress: (sent: Long, total: Long) -> Unit
+    ): String {
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "otg_flash.zip" }
+        val targetPath = runCatching {
+            val checkSd = shell("ls -d /sdcard >/dev/null 2>&1 && mkdir -p /sdcard/OTG_Flash && echo OK")
+            if (checkSd.contains("OK")) "/sdcard/OTG_Flash/$safeName" else "/tmp/$safeName"
+        }.getOrDefault("/tmp/$safeName")
+
+        pushUri(resolver, uri, targetPath, fileSize, onLog, onProgress)
+        onLog("اجرای نصب خودکار در ریکاوری کاستوم: twrp install $targetPath ...")
+        val out = shell("twrp install \"$targetPath\" 2>&1 || (which openrecoveryscript >/dev/null 2>&1 && echo 'install $targetPath' > /cache/recovery/openrecoveryscript && echo 'ORS_WRITTEN')", timeoutMs = 180000)
+        onLog(out.ifBlank { "فرمان نصب در TWRP پایان یافت." })
+        return out
+    }
+
+    fun installApk(
+        resolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        fileSize: Long,
+        onLog: (String) -> Unit,
+        onProgress: (sent: Long, total: Long) -> Unit
+    ): String {
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "app.apk" }
+        val remoteApk = "/data/local/tmp/$safeName"
+        pushUri(resolver, uri, remoteApk, fileSize, onLog, onProgress)
+        onLog("در حال نصب $safeName از طریق pm install -r ...")
+        val result = shell("pm install -r \"$remoteApk\"; rm -f \"$remoteApk\"", timeoutMs = 90000)
+        onLog("نتیجه نصب APK: ${result.trim()}")
+        return result
+    }
+
+    /**
+     * Sends a flashable .zip to a target device in Recovery ADB Sideload mode (`sideload::`).
+     * Supports AOSP `sideload-host:<size>:<block_size>` (ADB >= 1.0.32), `sideload-v2:<size>`,
+     * and legacy `sideload:<size>` with buffered RX handling.
      */
     fun sideloadUri(
         resolver: ContentResolver,
@@ -212,24 +481,40 @@ class AdbProtocol(private val binding: UsbBinding) {
         fileSize: Long,
         onLog: (String) -> Unit,
         onProgress: (sent: Long, total: Long) -> Unit
-    ) {
+    ) = synchronized(usbIoLock) {
         require(fileSize > 0L) { "حجم فایل زیپ نامعتبر است." }
+        if (adbMode == "recovery") {
+            throw IllegalStateException(
+                "گوشی اکنون در منوی اصلی ریکاوری (recovery::) است، نه حالت Sideload!\n" +
+                    "می‌توانید از دکمه جدید «نصب مستقیم در ریکاوری کاستوم (TWRP)» استفاده کنید یا دکمه «ورود خودکار به Sideload» را بزنید."
+            )
+        }
+
         val blockSize = 65536
         val wrteLimit = maxOf(4096, min(remoteMaxData, blockSize))
         val localId = localIdCounter++
         onLog("شروع ADB Sideload (sideload-host:$fileSize:$blockSize · maxdata=$wrteLimit)...")
         sendPacket(A_OPEN, localId, 0, "sideload-host:$fileSize:$blockSize\u0000".toByteArray(Charsets.US_ASCII))
 
-        val openResp = readPacket(30000)
+        var openResp = readPacket(30000)
+        while (openResp.arg1 != localId) {
+            openResp = readPacket(30000)
+        }
+
         if (openResp.cmd == A_CLSE) {
-            // Confirm CLSE and fall back to legacy streaming sideload:<size> (pre-1.0.32 recoveries only)
             runCatching { sendPacket(A_CLSE, localId, openResp.arg0) }
-            onLog("حالت sideload-host رد شد — تلاش با حالت کلاسیک sideload:$fileSize...")
+            onLog("حالت sideload-host پشتیبانی نشد — تلاش با حالت کلاسیک sideload:$fileSize...")
             val legacyId = localIdCounter++
             sendPacket(A_OPEN, legacyId, 0, "sideload:$fileSize\u0000".toByteArray(Charsets.US_ASCII))
-            val legResp = readPacket(20000)
+            var legResp = readPacket(20000)
+            while (legResp.arg1 != legacyId) {
+                legResp = readPacket(20000)
+            }
             if (legResp.cmd != A_OKAY) {
-                throw IllegalStateException("گوشی مقصد در حالت ADB Sideload نیست (در ریکاوری TWRP وارد Advanced → ADB Sideload شوید، کد پاسخ: 0x%X).".format(legResp.cmd))
+                throw IllegalStateException(
+                    "گوشی مقصد در حالت ADB Sideload نیست (در TWRP وارد Advanced → ADB Sideload شوید، کد: 0x%X)."
+                        .format(legResp.cmd)
+                )
             }
             val remoteId = legResp.arg0
             resolver.openInputStream(uri)?.use { input ->
@@ -240,15 +525,16 @@ class AdbProtocol(private val binding: UsbBinding) {
                     if (n <= 0) break
                     val chunk = if (n == buf.size) buf else buf.copyOf(n)
                     sendPacket(A_WRTE, legacyId, remoteId, chunk)
-                    val ack = readPacket(60000)
+                    var ack = readPacket(60000)
+                    while (ack.arg1 != legacyId) ack = readPacket(60000)
                     if (ack.cmd == A_CLSE) break
                     sentTotal += n
                     onProgress(min(sentTotal, fileSize), fileSize)
                 }
             } ?: throw IllegalStateException("امکان خواندن فایل زیپ وجود ندارد.")
-            sendPacket(A_CLSE, legacyId, remoteId)
-            onLog("ارسال فایل ADB Sideload کامل شد.")
-            return
+            runCatching { sendPacket(A_CLSE, legacyId, remoteId) }
+            onLog("ارسال فایل ADB Sideload (حالت کلاسیک) کامل شد.")
+            return@synchronized
         }
 
         if (openResp.cmd != A_OKAY) {
@@ -267,14 +553,17 @@ class AdbProtocol(private val binding: UsbBinding) {
         fun waitForOkayAndQueueWrte(timeoutMs: Int = 60000) {
             while (true) {
                 val pkt = readPacket(timeoutMs)
-                if (pkt.cmd == A_OKAY && pkt.arg1 == localId) {
-                    return
-                } else if (pkt.cmd == A_WRTE && pkt.arg1 == localId) {
-                    sendPacket(A_OKAY, localId, remoteId)
-                    enqueueControlBytes(pkt.payload)
-                } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
-                    remoteClosed = true
-                    return
+                if (pkt.arg1 != localId) continue
+                when (pkt.cmd) {
+                    A_OKAY -> return
+                    A_WRTE -> {
+                        sendPacket(A_OKAY, localId, remoteId)
+                        enqueueControlBytes(pkt.payload)
+                    }
+                    A_CLSE -> {
+                        remoteClosed = true
+                        return
+                    }
                 }
             }
         }
@@ -283,13 +572,17 @@ class AdbProtocol(private val binding: UsbBinding) {
             while (ctrlByteQueue.size < 8) {
                 if (remoteClosed) return "DONEDONE"
                 val pkt = readPacket(180000)
-                if (pkt.cmd == A_WRTE && pkt.arg1 == localId) {
-                    sendPacket(A_OKAY, localId, remoteId)
-                    enqueueControlBytes(pkt.payload)
-                } else if (pkt.cmd == A_CLSE && pkt.arg1 == localId) {
-                    remoteClosed = true
-                    if (ctrlByteQueue.isEmpty()) return "DONEDONE"
-                    break
+                if (pkt.arg1 != localId) continue
+                when (pkt.cmd) {
+                    A_WRTE -> {
+                        sendPacket(A_OKAY, localId, remoteId)
+                        enqueueControlBytes(pkt.payload)
+                    }
+                    A_CLSE -> {
+                        remoteClosed = true
+                        if (ctrlByteQueue.isEmpty()) return "DONEDONE"
+                        break
+                    }
                 }
             }
             val takeLen = min(8, ctrlByteQueue.size)
@@ -311,7 +604,7 @@ class AdbProtocol(private val binding: UsbBinding) {
                         runCatching { sendPacket(A_CLSE, localId, remoteId) }
                         onProgress(fileSize, fileSize)
                         onLog("ADB Sideload با موفقیت روی ریکاورى تمام شد (DONEDONE).")
-                        return
+                        return@synchronized
                     }
                     if (msg == "FAILFAIL") {
                         runCatching { sendPacket(A_CLSE, localId, remoteId) }
@@ -353,7 +646,6 @@ class AdbProtocol(private val binding: UsbBinding) {
                         } ?: throw IllegalStateException("خطا در خواندن بلاک $blockIdx از فایل زیپ.")
                     }
 
-                    // Respect remote maxdata (e.g. 4096 on older TWRP or 256K on newer) per A_WRTE
                     var pos = 0
                     while (pos < payload.size) {
                         val partLen = min(wrteLimit, payload.size - pos)
