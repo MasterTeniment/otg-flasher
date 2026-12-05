@@ -126,8 +126,11 @@ import com.otgflashtool.app.protocol.DownloadModeFlashOptions
 import com.otgflashtool.app.protocol.DownloadModeProtocol
 import com.otgflashtool.app.protocol.DownloadModeRebootMode
 import com.otgflashtool.app.protocol.DownloadModeSlotInput
+import com.otgflashtool.app.protocol.FastbootDeviceInfo
 import com.otgflashtool.app.protocol.FastbootProtocol
 import com.otgflashtool.app.protocol.PitEntry
+import com.otgflashtool.app.protocol.SamsungAtDeviceInfo
+import com.otgflashtool.app.protocol.SamsungAtModemProtocol
 import com.otgflashtool.app.protocol.ScannedPartitionItem
 import com.otgflashtool.app.service.FlashForegroundService
 import com.otgflashtool.app.usb.DetectedProtocol
@@ -161,7 +164,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.1.2"
+private const val APP_VERSION_LABEL = "v3.2.0"
 
 data class PickedFile(
     val uri: Uri,
@@ -191,8 +194,12 @@ class MainActivity : ComponentActivity() {
     private var activeAdb by mutableStateOf<AdbProtocol?>(null)
     private var activeDownloadMode by mutableStateOf<DownloadModeProtocol?>(null)
     private var activeFastboot by mutableStateOf<FastbootProtocol?>(null)
+    private var activeAtModem by mutableStateOf<SamsungAtModemProtocol?>(null)
+    private var samAtInfo by mutableStateOf<SamsungAtDeviceInfo?>(null)
+    private var fastbootInfo by mutableStateOf<FastbootDeviceInfo?>(null)
     private var pitEntries by mutableStateOf<List<PitEntry>>(emptyList())
     private var statusMessage by mutableStateOf("")
+    private var isStatusError by mutableStateOf(false)
     private var isBusy by mutableStateOf(false)
     private var progressFraction by mutableFloatStateOf(0f)
     private var progressLabel by mutableStateOf("")
@@ -228,6 +235,7 @@ class MainActivity : ComponentActivity() {
                         connectToDevice(device)
                     } else {
                         addLog("USB permission denied by user.")
+                        isStatusError = true
                         statusMessage = strings().usbPermDenied
                     }
                 }
@@ -490,10 +498,14 @@ class MainActivity : ComponentActivity() {
         activeDownloadMode = null
         activeFastboot = null
         activeAdb = null
+        activeAtModem = null
+        samAtInfo = null
+        fastbootInfo = null
         adbModeState = ""
         pitEntries = emptyList()
         progressFraction = 0f
         progressLabel = ""
+        isStatusError = false
         statusMessage = strings().usbDisconnectedMsg
     }
 
@@ -503,6 +515,7 @@ class MainActivity : ComponentActivity() {
         val port = portStr.trim().toIntOrNull()?.takeIf { it in 1..65535 }
             ?: DownloadModeProtocol.DEFAULT_WIRELESS_PORT
         isBusy = true
+        isStatusError = false
         progressFraction = 0.25f
         progressLabel = strings().wirelessConnectingMsg
         statusMessage = strings().wirelessConnectingMsg
@@ -518,6 +531,9 @@ class MainActivity : ComponentActivity() {
                     activeDownloadMode = null
                     activeFastboot = null
                     activeAdb = null
+                    activeAtModem = null
+                    samAtInfo = null
+                    fastbootInfo = null
                     adbModeState = ""
                     pitEntries = emptyList()
                 }
@@ -531,12 +547,14 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     activeDownloadMode = dl
                     pitEntries = dumpedPit
+                    isStatusError = false
                     statusMessage = strings().wirelessConnectedMsg(endpoint)
                 }
             } catch (e: Exception) {
                 if (!promoted) dl?.closeTransport()
                 addLog("Wireless connection error: ${e.message ?: "unknown"}")
                 runOnUiThread {
+                    isStatusError = true
                     statusMessage = e.message ?: "Wireless Connection Error"
                 }
             } finally {
@@ -552,6 +570,7 @@ class MainActivity : ComponentActivity() {
     private fun connectToDevice(device: UsbDevice) {
         if (isBusy) return
         isBusy = true
+        isStatusError = false
         progressFraction = 0.15f
         progressLabel = "1/3 · ${strings().usbConnecting}"
         statusMessage = strings().usbConnecting
@@ -567,6 +586,9 @@ class MainActivity : ComponentActivity() {
                     activeDownloadMode = null
                     activeFastboot = null
                     activeAdb = null
+                    activeAtModem = null
+                    samAtInfo = null
+                    fastbootInfo = null
                     adbModeState = ""
                     pitEntries = emptyList()
                 }
@@ -587,6 +609,26 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    DetectedProtocol.SAMSUNG_AT_MODEM -> {
+                        runOnUiThread {
+                            progressFraction = 0.60f
+                            progressLabel = "2/2 · Samsung AT Modem..."
+                        }
+                        val modem = SamsungAtModemProtocol(binding)
+                        val info = runCatching { modem.probeDeviceInfo { addLog(it) } }.getOrNull()
+                        promoted = true
+                        val summary = listOfNotNull(
+                            info?.model?.takeIf { it.isNotBlank() },
+                            info?.cscCode?.takeIf { it.isNotBlank() }?.let { "CSC=$it" }
+                        ).joinToString(" · ")
+                        runOnUiThread {
+                            activeBinding = binding
+                            activeAtModem = modem
+                            samAtInfo = info
+                            statusMessage = "Samsung AT Modem — ${summary.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                        }
+                    }
+
                     DetectedProtocol.ADB -> {
                         runOnUiThread {
                             progressFraction = 0.60f
@@ -594,10 +636,16 @@ class MainActivity : ComponentActivity() {
                         }
                         val adb = AdbProtocol(binding, filesDir)
                         val banner = adb.connectAndAuth { addLog(it) }
+                        val companionModem = if (binding.supportsSamsungAtModem && !adb.adbMode.equals("sideload", ignoreCase = true)) {
+                            SamsungAtModemProtocol(binding)
+                        } else {
+                            null
+                        }
                         promoted = true
                         runOnUiThread {
                             activeBinding = binding
                             activeAdb = adb
+                            activeAtModem = companionModem
                             adbModeState = adb.adbMode
                             statusMessage = "ADB (${adb.adbMode}) — ${banner.ifBlank { NativeUsbCore.describeDevice(device) }}"
                         }
@@ -609,19 +657,21 @@ class MainActivity : ComponentActivity() {
                             progressLabel = "2/2 · Fastboot..."
                         }
                         val fb = FastbootProtocol(binding)
-                        val prod = runCatching { fb.sendCommand("getvar:product").message }.getOrDefault("")
+                        val info = runCatching { fb.inspectVariables { addLog(it) } }.getOrNull()
+                        val prod = info?.product?.ifBlank { "" } ?: ""
                         addLog("Fastboot ready (product=${prod.ifBlank { "unknown" }}).")
                         promoted = true
                         runOnUiThread {
                             activeBinding = binding
                             activeFastboot = fb
+                            fastbootInfo = info
                             statusMessage = "Fastboot — ${prod.ifBlank { NativeUsbCore.describeDevice(device) }}"
                         }
                     }
 
                     else -> {
                         binding.close()
-                        throw IllegalStateException("No flashable protocol (Download Mode / ADB / Fastboot) found on device.")
+                        throw IllegalStateException("No flashable protocol (Download Mode / ADB / Fastboot / Samsung AT) found on device.")
                     }
                 }
             } catch (e: Exception) {
@@ -630,6 +680,7 @@ class MainActivity : ComponentActivity() {
                 }
                 addLog("Connection error: ${e.message ?: "unknown"}")
                 runOnUiThread {
+                    isStatusError = true
                     statusMessage = e.message ?: "USB connection error"
                 }
             } finally {
@@ -698,6 +749,7 @@ class MainActivity : ComponentActivity() {
         var adbPushFile by remember { mutableStateOf<PickedFile?>(null) }
         var adbPushRemotePath by remember { mutableStateOf("/sdcard/Download/") }
         var pendingApkToZipSource by remember { mutableStateOf<PickedFile?>(null) }
+        var samCscInput by remember { mutableStateOf("XSG") }
 
         val notifPermissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -814,10 +866,14 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         progressFraction = 1f
+                        isStatusError = false
                         adbOutput = out.ifBlank { s.adbInstallApkDone(picked.name) }
                         statusMessage = s.adbInstallApkDone(picked.name)
                     } catch (e: Exception) {
                         addLog("APK install error: ${e.message}")
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isStatusError = true
                         statusMessage = e.message ?: "APK Install Error"
                     } finally {
                         FlashForegroundService.stop(this@MainActivity)
@@ -863,10 +919,14 @@ class MainActivity : ComponentActivity() {
                         val savedZip = resolvePickedFile(destUri)
                         sideloadZipFile = savedZip
                         progressFraction = 1f
+                        isStatusError = false
                         statusMessage = s.magiskConvertDone(savedZip.name)
                         addLog("Converted Magisk APK -> Flashable ZIP: ${savedZip.name} (${formatBytes(savedZip.size)})")
                     } catch (e: Exception) {
                         addLog("APK -> ZIP error: ${e.message}")
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isStatusError = true
                         statusMessage = e.message ?: "APK Conversion Error"
                     } finally {
                         isBusy = false
@@ -890,6 +950,7 @@ class MainActivity : ComponentActivity() {
                     }
                     if (!validPkHeader) {
                         addLog("Invalid APK/ZIP header for ${picked.name}")
+                        isStatusError = true
                         statusMessage = s.magiskInvalidApkError
                     } else {
                         pendingApkToZipSource = picked
@@ -1179,9 +1240,13 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                             progressFraction = 1f
+                            isStatusError = false
                             statusMessage = s.flashPassMsg
                         } catch (e: Exception) {
                             addLog("Flash error: ${e.message}")
+                            progressFraction = 0f
+                            progressLabel = ""
+                            isStatusError = true
                             statusMessage = e.message ?: "Flash Error"
                         } finally {
                             FlashForegroundService.stop(this@MainActivity)
@@ -1274,8 +1339,12 @@ class MainActivity : ComponentActivity() {
                             }
                             if (errors.isEmpty()) {
                                 progressFraction = 1f
+                                isStatusError = false
                                 statusMessage = s.flashPassMsg
                             } else {
+                                progressFraction = 0f
+                                progressLabel = ""
+                                isStatusError = true
                                 statusMessage = errors.first()
                             }
                         } finally {
@@ -1590,10 +1659,14 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     progressFraction = 1f
+                                    isStatusError = false
                                     adbOutput = result.ifBlank { s.twrpFlashDone(zipFile.name) }
                                     statusMessage = s.twrpFlashDone(zipFile.name)
                                 } catch (e: Exception) {
                                     addLog("TWRP direct flash error: ${e.message}")
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = true
                                     statusMessage = e.message ?: "TWRP Flash Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
@@ -1684,9 +1757,13 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     progressFraction = 1f
+                                    isStatusError = false
                                     statusMessage = s.adbPushDone(remotePath)
                                 } catch (e: Exception) {
                                     addLog("ADB Push error: ${e.message}")
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = true
                                     statusMessage = e.message ?: "ADB Push Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
@@ -1705,8 +1782,27 @@ class MainActivity : ComponentActivity() {
                         },
                         fastbootFile = fastbootFile,
                         fastbootPartition = fastbootPartition,
+                        fastbootInfo = fastbootInfo,
                         onFastbootPartitionChange = { fastbootPartition = it },
                         onPickFastbootFile = { fastbootPicker.launch(arrayOf("*/*")) },
+                        onInspectFastbootVars = {
+                            val fb = activeFastboot ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    val info = withContext(Dispatchers.IO) { fb.inspectVariables { addLog(it) } }
+                                    fastbootInfo = info
+                                    isStatusError = false
+                                    statusMessage = "Fastboot — ${info.product.ifBlank { "OK" }} (${info.currentSlot.ifBlank { "no-slot" }})"
+                                } catch (e: Exception) {
+                                    addLog("Fastboot inspect error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Fastboot Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
                         onFastbootFlash = {
                             val fb = activeFastboot ?: return@AdbFastbootTab
                             val file = fastbootFile ?: return@AdbFastbootTab
@@ -1728,6 +1824,7 @@ class MainActivity : ComponentActivity() {
                                             resolver = contentResolver,
                                             partition = part,
                                             uri = file.uri,
+                                            fileName = file.name,
                                             fileSize = file.size,
                                             onLog = { addLog(it) },
                                             onProgress = { sent, total ->
@@ -1750,9 +1847,13 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     progressFraction = 1f
+                                    isStatusError = false
                                     statusMessage = s.fastbootFlashDone(part)
                                 } catch (e: Exception) {
                                     addLog("Fastboot error: ${e.message}")
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = true
                                     statusMessage = e.message ?: "Fastboot Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
@@ -1769,8 +1870,71 @@ class MainActivity : ComponentActivity() {
                                     val r = withContext(Dispatchers.IO) { fb.sendCommand(cmd) }
                                     r.infoLines.forEach { addLog("INFO: $it") }
                                     addLog("${r.status}: ${r.message}")
+                                    isStatusError = r.status == "FAIL"
+                                    statusMessage = "${r.status}: ${r.message.ifBlank { cmd }}"
                                 } catch (e: Exception) {
                                     addLog("Fastboot command error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Fastboot Command Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        samCscCode = samCscInput,
+                        onSamCscCodeChange = { samCscInput = it.uppercase().take(3) },
+                        samAtInfo = samAtInfo,
+                        onReadSamAtInfo = {
+                            val modem = activeAtModem ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    val info = withContext(Dispatchers.IO) { modem.probeDeviceInfo { addLog(it) } }
+                                    samAtInfo = info
+                                    isStatusError = false
+                                    statusMessage = "Samsung AT — ${info.model.ifBlank { "OK" }} (CSC=${info.cscCode.ifBlank { "?" }})"
+                                } catch (e: Exception) {
+                                    addLog("Samsung AT error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Samsung AT Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onChangeSamCsc = { targetCsc ->
+                            val modem = activeAtModem ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    val updated = withContext(Dispatchers.IO) { modem.changeCsc(targetCsc) { addLog(it) } }
+                                    val refreshed = withContext(Dispatchers.IO) {
+                                        runCatching { modem.probeDeviceInfo { addLog(it) } }.getOrNull()
+                                    }
+                                    if (refreshed != null) samAtInfo = refreshed
+                                    isStatusError = false
+                                    statusMessage = s.samCscChangedMsg(updated)
+                                } catch (e: Exception) {
+                                    addLog("Samsung CSC error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Samsung CSC Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onRebootSamAt = {
+                            val modem = activeAtModem ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    withContext(Dispatchers.IO) { modem.rebootDevice { addLog(it) } }
+                                    isStatusError = false
+                                    statusMessage = s.adbRebootSent("System (AT+CFUN=1,1)")
+                                } catch (e: Exception) {
+                                    addLog("Samsung AT reboot error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "AT Reboot Error"
                                 } finally {
                                     isBusy = false
                                 }
@@ -1842,9 +2006,13 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     progressFraction = 1f
+                                    isStatusError = false
                                     statusMessage = s.sideloadDoneMsg
                                 } catch (e: Exception) {
                                     addLog("ADB Sideload error: ${e.message}")
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = true
                                     statusMessage = e.message ?: "ADB Sideload Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
@@ -2021,59 +2189,30 @@ class MainActivity : ComponentActivity() {
         ) {
             Column(
                 modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = if (connected) s.usbConnectedTitle else s.usbStatusTitle,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (connected) Color(0xFF34D399) else Color.White
-                        )
-                        Text(
-                            text = statusMessage,
-                            fontSize = 12.sp,
-                            color = Color(0xFF94A3B8),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (connected && activeAdb != null && adbModeState.isNotBlank()) {
-                            Text(
-                                text = s.adbModeBadge(adbModeState),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (adbModeState.equals("sideload", ignoreCase = true)) {
-                                    Color(0xFFFCD34D)
-                                } else {
-                                    Color(0xFF34D399)
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        val boundDriver = activeBinding?.driverProfile?.driverLabel
-                        if (connected && !boundDriver.isNullOrBlank()) {
-                            Text(
-                                text = s.usbDriverLabel(boundDriver),
-                                fontSize = 11.sp,
-                                color = Color(0xFF60A5FA),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                    Text(
+                        text = if (connected) s.usbConnectedTitle else s.usbStatusTitle,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 2,
+                        color = if (connected) Color(0xFF34D399) else Color.White,
+                        modifier = Modifier.weight(1f)
+                    )
 
                     Spacer(modifier = Modifier.width(8.dp))
 
                     if (connected) {
-                        OutlinedButton(onClick = { disconnectActive() }, enabled = !isBusy) {
+                        OutlinedButton(
+                            onClick = { disconnectActive() },
+                            enabled = !isBusy,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
                             Icon(Icons.Default.UsbOff, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(s.usbDisconnect, fontSize = 12.sp)
@@ -2097,6 +2236,40 @@ class MainActivity : ComponentActivity() {
                             Text(s.usbScanConnect, fontSize = 12.sp, maxLines = 1)
                         }
                     }
+                }
+
+                Text(
+                    text = statusMessage,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = if (isStatusError) Color(0xFFFCA5A5) else Color(0xFF94A3B8),
+                    maxLines = if (isStatusError) 4 else 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (connected && activeAdb != null && adbModeState.isNotBlank()) {
+                    Text(
+                        text = s.adbModeBadge(adbModeState),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (adbModeState.equals("sideload", ignoreCase = true)) {
+                            Color(0xFFFCD34D)
+                        } else {
+                            Color(0xFF34D399)
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                val boundDriver = activeBinding?.driverProfile?.driverLabel
+                if (connected && !boundDriver.isNullOrBlank()) {
+                    Text(
+                        text = s.usbDriverLabel(boundDriver),
+                        fontSize = 11.sp,
+                        color = Color(0xFF60A5FA),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 if (!connected && attachedDevices.isNotEmpty()) {
@@ -2850,10 +3023,18 @@ class MainActivity : ComponentActivity() {
         onPickAndInstallApk: () -> Unit,
         fastbootFile: PickedFile?,
         fastbootPartition: String,
+        fastbootInfo: FastbootDeviceInfo?,
         onFastbootPartitionChange: (String) -> Unit,
         onPickFastbootFile: () -> Unit,
+        onInspectFastbootVars: () -> Unit,
         onFastbootFlash: () -> Unit,
         onFastbootCommand: (String) -> Unit,
+        samCscCode: String,
+        onSamCscCodeChange: (String) -> Unit,
+        samAtInfo: SamsungAtDeviceInfo?,
+        onReadSamAtInfo: () -> Unit,
+        onChangeSamCsc: (String) -> Unit,
+        onRebootSamAt: () -> Unit,
         sideloadZipFile: PickedFile?,
         onDownloadMagisk: () -> Unit,
         onConvertMagiskApkToZip: () -> Unit,
@@ -2864,6 +3045,7 @@ class MainActivity : ComponentActivity() {
         val isSideloadMode = adbMode.equals("sideload", ignoreCase = true)
         val isRecoveryMode = adbMode.equals("recovery", ignoreCase = true)
         val fbReady = activeFastboot != null && !isBusy
+        val samAtReady = activeAtModem != null && !isBusy
 
         Column(
             modifier = Modifier
@@ -3178,8 +3360,16 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        var pendingProtectedConfirm by remember { mutableStateOf(false) }
+
                         Button(
-                            onClick = onFastbootFlash,
+                            onClick = {
+                                if (FastbootProtocol.isProtectedPartition(fastbootPartition)) {
+                                    pendingProtectedConfirm = true
+                                } else {
+                                    onFastbootFlash()
+                                }
+                            },
                             enabled = fbReady && fastbootFile != null,
                             modifier = Modifier.weight(1.4f)
                         ) {
@@ -3191,6 +3381,105 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(s.fastbootRebootBtn)
+                        }
+
+                        if (pendingProtectedConfirm) {
+                            val targetPart = fastbootPartition.trim().ifBlank { "boot" }
+                            AlertDialog(
+                                onDismissRequest = { pendingProtectedConfirm = false },
+                                containerColor = Color(0xFF111827),
+                                titleContentColor = Color.White,
+                                textContentColor = Color(0xFFCBD5E1),
+                                icon = {
+                                    Icon(
+                                        Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFBBF24),
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                },
+                                title = { Text(s.fastbootProtectedConfirmTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+                                text = { Text(s.fastbootProtectedConfirmBody(targetPart), fontSize = 12.sp, lineHeight = 19.sp) },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            pendingProtectedConfirm = false
+                                            onFastbootFlash()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                                    ) {
+                                        Text(s.fastbootProtectedConfirmBtn)
+                                    }
+                                },
+                                dismissButton = {
+                                    OutlinedButton(onClick = { pendingProtectedConfirm = false }) {
+                                        Text(s.closeBtn)
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    // Fastboot Inspector + Fastbootd + A/B Slot switcher (inspired by OPxFlasher)
+                    if (fastbootInfo != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF0B1220), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            val summary = buildList {
+                                if (fastbootInfo.product.isNotBlank()) add("product=${fastbootInfo.product}")
+                                if (fastbootInfo.currentSlot.isNotBlank()) add("slot=${fastbootInfo.currentSlot}")
+                                if (fastbootInfo.isUserspace.isNotBlank()) add("fastbootd=${fastbootInfo.isUserspace}")
+                                if (fastbootInfo.unlocked.isNotBlank()) add("unlocked=${fastbootInfo.unlocked}")
+                                if (fastbootInfo.maxDownloadSize.isNotBlank()) add("max-dl=${fastbootInfo.maxDownloadSize}")
+                            }.joinToString(" · ")
+                            Text(
+                                text = summary.ifBlank { "Fastboot connected" },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = Color(0xFF93C5FD),
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onInspectFastbootVars,
+                            enabled = fbReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1.3f)
+                        ) {
+                            Text(s.fastbootInspectBtn, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { onFastbootCommand("reboot-fastboot") },
+                            enabled = fbReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.fastbootFastbootdBtn, fontSize = 10.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onFastbootCommand("set_active:a") },
+                            enabled = fbReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(0.8f)
+                        ) {
+                            Text(s.fastbootSlotABtn, fontSize = 10.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onFastbootCommand("set_active:b") },
+                            enabled = fbReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(0.8f)
+                        ) {
+                            Text(s.fastbootSlotBBtn, fontSize = 10.sp, maxLines = 1)
                         }
                     }
 
@@ -3277,6 +3566,136 @@ class MainActivity : ComponentActivity() {
                             },
                             dismissButton = {
                                 OutlinedButton(onClick = { pendingOemCmd = null }) {
+                                    Text(s.closeBtn)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Samsung OTG AT Modem & CSC Changer Card (no root / no PC)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF06B6D4).copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            ) {
+                var pendingSamCscConfirm by remember { mutableStateOf(false) }
+
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Language,
+                            contentDescription = null,
+                            tint = Color(0xFF22D3EE),
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Text(
+                            text = s.samCscCardTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = Color.White
+                        )
+                    }
+
+                    Text(
+                        text = s.samCscCardDesc,
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                        lineHeight = 17.sp
+                    )
+
+                    if (samAtInfo != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF082F49).copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            val infoText = buildList {
+                                if (samAtInfo.model.isNotBlank()) add("Model: ${samAtInfo.model}")
+                                if (samAtInfo.cscCode.isNotBlank()) add("CSC: ${samAtInfo.cscCode}")
+                                if (samAtInfo.pdaVersion.isNotBlank()) add("FW: ${samAtInfo.pdaVersion}")
+                            }.joinToString(" · ").ifBlank { samAtInfo.rawLines.take(2).joinToString(" | ") }
+                            Text(
+                                text = infoText.ifBlank { "Samsung AT Modem Ready" },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = Color(0xFF67E8F9)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = samCscCode,
+                        onValueChange = onSamCscCodeChange,
+                        label = { Text(s.samCscCodeLabel, fontSize = 11.sp, maxLines = 1) },
+                        textStyle = TextStyle(textDirection = TextDirection.Ltr),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onReadSamAtInfo,
+                            enabled = samAtReady,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.samCscReadInfoBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Button(
+                            onClick = { pendingSamCscConfirm = true },
+                            enabled = samAtReady && samCscCode.trim().length == 3,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0891B2)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.samCscChangeBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onRebootSamAt,
+                        enabled = samAtReady,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(s.samCscRebootBtn, fontSize = 11.sp)
+                    }
+
+                    if (pendingSamCscConfirm) {
+                        val cscClean = samCscCode.trim().uppercase()
+                        AlertDialog(
+                            onDismissRequest = { pendingSamCscConfirm = false },
+                            containerColor = Color(0xFF111827),
+                            titleContentColor = Color.White,
+                            textContentColor = Color(0xFFCBD5E1),
+                            title = { Text(s.samCscConfirmTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+                            text = { Text(s.samCscConfirmBody(cscClean), fontSize = 12.sp, lineHeight = 19.sp) },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        pendingSamCscConfirm = false
+                                        onChangeSamCsc(cscClean)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0891B2))
+                                ) {
+                                    Text(s.fastbootOemConfirmBtn)
+                                }
+                            },
+                            dismissButton = {
+                                OutlinedButton(onClick = { pendingSamCscConfirm = false }) {
                                     Text(s.closeBtn)
                                 }
                             }
@@ -3398,6 +3817,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun GuideTab(s: UiStrings) {
         var devGuideExpanded by remember { mutableStateOf(false) }
+        var fullDlGuideExpanded by remember { mutableStateOf(false) }
 
         Column(
             modifier = Modifier
@@ -3601,6 +4021,78 @@ class MainActivity : ComponentActivity() {
                         color = Color(0xFF34D399)
                     )
                     Text(text = s.guide5Body, fontSize = 12.sp, color = Color(0xFFCBD5E1), lineHeight = 20.sp)
+                }
+            }
+
+            // Separate collapsed-by-default Full OTG Download Mode Reference Manual with arrow toggle
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        if (fullDlGuideExpanded) Color(0xFF3B82F6).copy(alpha = 0.7f) else Color(0xFF334155),
+                        RoundedCornerShape(16.dp)
+                    )
+                    .clickable { fullDlGuideExpanded = !fullDlGuideExpanded }
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = s.guideFullDlToggleTitle,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = Color(0xFF60A5FA)
+                            )
+                            Text(
+                                text = s.guideFullDlToggleSubtitle,
+                                fontSize = 11.sp,
+                                color = Color(0xFF94A3B8)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .background(Color(0xFF1E293B), RoundedCornerShape(8.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (fullDlGuideExpanded) {
+                                    Icons.Default.KeyboardArrowUp
+                                } else {
+                                    Icons.Default.KeyboardArrowDown
+                                },
+                                contentDescription = null,
+                                tint = Color(0xFF60A5FA),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = fullDlGuideExpanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HorizontalDivider(color = Color(0xFF1E293B))
+                            Text(
+                                text = s.guideFullDlSections,
+                                fontSize = 12.sp,
+                                color = Color(0xFFE2E8F0),
+                                lineHeight = 21.sp
+                            )
+                        }
+                    }
                 }
             }
         }

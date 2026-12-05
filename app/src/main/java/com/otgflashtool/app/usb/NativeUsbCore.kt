@@ -10,6 +10,7 @@ import android.os.Build
 
 enum class DetectedProtocol {
     DOWNLOAD_MODE,
+    SAMSUNG_AT_MODEM,
     ADB,
     FASTBOOT,
     EDL_9008,
@@ -61,16 +62,24 @@ object UsbDriverRegistry {
         val vendor = VENDOR_NAMES[vid] ?: "Android USB"
 
         val label = when {
-            vid == 0x04E8 && pid in setOf(0x685D, 0x6601, 0x68C3, 0x68A9, 0x685E) ->
-                "Samsung Download Mode / CDC-ACM"
+            vid == 0x04E8 && protocol == DetectedProtocol.DOWNLOAD_MODE ->
+                "Samsung Download Mode / Loke CDC-ACM"
+            vid == 0x04E8 && protocol == DetectedProtocol.SAMSUNG_AT_MODEM ->
+                "Samsung Composite USB Modem / CSC AT (CDC-ACM)"
             vid == 0x04E8 && protocol == DetectedProtocol.ADB ->
-                "Samsung Composite ADB / Recovery"
+                "Samsung Composite ADB / Recovery + Modem"
             vid == 0x18D1 && pid == 0xD001 ->
                 "Google / TWRP ADB Sideload Driver"
             vid == 0x18D1 && pid == 0xD00D ->
-                "Google Fastboot / Bootloader Driver"
+                "Google Fastbootd / Userspace Bootloader"
             vid == 0x18D1 && protocol == DetectedProtocol.ADB ->
                 "Google / AOSP ADB & Recovery Driver"
+            vid in setOf(0x2A70, 0x22D9) && protocol == DetectedProtocol.FASTBOOT ->
+                "$vendor Fastboot / Bootloader Driver"
+            vid == 0x2717 && protocol == DetectedProtocol.FASTBOOT ->
+                "Xiaomi / Mi Fastboot Bootloader Driver"
+            vid == 0x2D95 && protocol == DetectedProtocol.FASTBOOT ->
+                "Vivo / iQOO Fastboot Bootloader Driver"
             vid == 0x05C6 && pid == 0x9008 ->
                 "Qualcomm HS-USB QDLoader 9008 (EDL)"
             vid == 0x05C6 && protocol == DetectedProtocol.ADB ->
@@ -101,8 +110,17 @@ data class UsbBinding(
     val dataInterface: UsbInterface,
     var controlInterface: UsbInterface?,
     val epIn: UsbEndpoint,
-    val epOut: UsbEndpoint
+    val epOut: UsbEndpoint,
+    val companionCdcCtrl: UsbInterface? = null,
+    val companionCdcData: UsbInterface? = null,
+    val companionCdcEpIn: UsbEndpoint? = null,
+    val companionCdcEpOut: UsbEndpoint? = null
 ) {
+    val supportsSamsungAtModem: Boolean
+        get() = protocol == DetectedProtocol.SAMSUNG_AT_MODEM ||
+            (device.vendorId == NativeUsbCore.TARGET_VENDOR_ID &&
+                companionCdcData != null && companionCdcEpIn != null && companionCdcEpOut != null)
+
     fun resetDataInterface(onLog: ((String) -> Unit)? = null): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -163,6 +181,8 @@ data class UsbBinding(
     }
 
     fun close() {
+        runCatching { companionCdcCtrl?.let { connection.releaseInterface(it) } }
+        runCatching { companionCdcData?.let { connection.releaseInterface(it) } }
         runCatching { controlInterface?.let { connection.releaseInterface(it) } }
         runCatching { connection.releaseInterface(dataInterface) }
         runCatching { connection.close() }
@@ -172,6 +192,7 @@ data class UsbBinding(
 object NativeUsbCore {
     const val TARGET_VENDOR_ID = 0x04E8
     private val DOWNLOAD_MODE_PIDS = setOf(0x685D, 0x6601, 0x68C3, 0x68A9, 0x685E)
+    private val SAMSUNG_AT_COMPOSITE_PIDS = setOf(0x6860, 0x6861, 0x6863, 0x6864, 0x6865, 0x6866, 0x6868, 0x6877)
     private val MTK_PRELOADER_PIDS = setOf(0x0003, 0x2000, 0x2001)
 
     private const val ADB_CLASS = 0xFF
@@ -189,7 +210,7 @@ object NativeUsbCore {
     fun detectProtocol(device: UsbDevice): DetectedProtocol {
         var hasAdb = false
         var hasFastboot = false
-        var hasCdc = false
+        var hasCdcData = false
         var hasMtp = false
 
         for (i in 0 until device.interfaceCount) {
@@ -198,22 +219,25 @@ object NativeUsbCore {
                 if (iface.interfaceProtocol == FASTBOOT_PROTOCOL) hasFastboot = true
                 if (iface.interfaceProtocol == ADB_PROTOCOL) hasAdb = true
             }
-            if (iface.interfaceClass == CDC_DATA_CLASS || iface.interfaceClass == CDC_CTRL_CLASS) {
-                hasCdc = true
+            if (iface.interfaceClass == CDC_DATA_CLASS) {
+                val (inEp, outEp) = findBulkEndpoints(iface)
+                if (inEp != null && outEp != null) hasCdcData = true
             }
             if (iface.interfaceClass == 0x06 || iface.interfaceClass == 0x08) {
                 hasMtp = true
             }
         }
 
-        val isDownloadVendor = device.vendorId == TARGET_VENDOR_ID
-        val isDownloadPid = isDownloadVendor && device.productId in DOWNLOAD_MODE_PIDS
+        val isSamsung = device.vendorId == TARGET_VENDOR_ID
+        val isDownloadPid = isSamsung && device.productId in DOWNLOAD_MODE_PIDS
 
         return when {
             hasFastboot -> DetectedProtocol.FASTBOOT
             isDownloadPid && !hasMtp && !hasAdb -> DetectedProtocol.DOWNLOAD_MODE
             hasAdb -> DetectedProtocol.ADB
-            isDownloadVendor && hasCdc && !hasMtp -> DetectedProtocol.DOWNLOAD_MODE
+            isSamsung && hasCdcData && (hasMtp || device.productId in SAMSUNG_AT_COMPOSITE_PIDS) ->
+                DetectedProtocol.SAMSUNG_AT_MODEM
+            isSamsung && hasCdcData && !hasMtp -> DetectedProtocol.DOWNLOAD_MODE
             device.vendorId == 0x05C6 && device.productId == 0x9008 -> DetectedProtocol.EDL_9008
             device.vendorId == 0x0E8D && device.productId in MTK_PRELOADER_PIDS -> DetectedProtocol.MTK_BROM
             hasMtp -> DetectedProtocol.MTP_ONLY
@@ -239,7 +263,7 @@ object NativeUsbCore {
     /**
      * Opens the external USB device via official Android UsbManager (No Root required),
      * sets configuration cleanly for legacy hosts and targets, force-claims interfaces,
-     * clears endpoint halts across Download Mode, ADB, and Fastboot, and drains stale RX bytes.
+     * clears endpoint halts across Download Mode, ADB, Fastboot, and Samsung AT Modem, and drains stale RX bytes.
      */
     fun bindDevice(
         usbManager: UsbManager,
@@ -274,8 +298,25 @@ object NativeUsbCore {
         var epIn: UsbEndpoint? = null
         var epOut: UsbEndpoint? = null
 
+        var compCdcCtrl: UsbInterface? = null
+        var compCdcData: UsbInterface? = null
+        var compCdcEpIn: UsbEndpoint? = null
+        var compCdcEpOut: UsbEndpoint? = null
+
         for (i in 0 until device.interfaceCount) {
             val iface = device.getInterface(i)
+            if (iface.interfaceClass == CDC_CTRL_CLASS && compCdcCtrl == null) {
+                compCdcCtrl = iface
+            }
+            if (iface.interfaceClass == CDC_DATA_CLASS && compCdcData == null) {
+                val (inEp, outEp) = findBulkEndpoints(iface)
+                if (inEp != null && outEp != null) {
+                    compCdcData = iface
+                    compCdcEpIn = inEp
+                    compCdcEpOut = outEp
+                }
+            }
+
             val matchesTarget = when (protocol) {
                 DetectedProtocol.FASTBOOT ->
                     iface.interfaceClass == ADB_CLASS &&
@@ -287,7 +328,7 @@ object NativeUsbCore {
                         iface.interfaceSubclass == ADB_SUBCLASS &&
                         iface.interfaceProtocol == ADB_PROTOCOL
 
-                DetectedProtocol.DOWNLOAD_MODE -> {
+                DetectedProtocol.DOWNLOAD_MODE, DetectedProtocol.SAMSUNG_AT_MODEM -> {
                     if (iface.interfaceClass == CDC_CTRL_CLASS && ctrlIface == null) {
                         ctrlIface = iface
                     }
@@ -331,6 +372,26 @@ object NativeUsbCore {
             throw IllegalStateException("تصاحب اینترفیس داده #${dataIface.id} ناموفق بود.")
         }
 
+        // For composite Samsung ADB + CDC-ACM Modem devices, also claim the companion CDC-ACM interface cleanly
+        val attachCompanionCdc = protocol == DetectedProtocol.ADB &&
+            device.vendorId == TARGET_VENDOR_ID &&
+            compCdcData != null &&
+            compCdcData.id != dataIface.id
+        if (attachCompanionCdc && compCdcData != null) {
+            val claimedCompanion = runCatching { conn.claimInterface(compCdcData, true) }.getOrDefault(false)
+            if (!claimedCompanion) {
+                compCdcCtrl = null
+                compCdcData = null
+                compCdcEpIn = null
+                compCdcEpOut = null
+            }
+        } else {
+            compCdcCtrl = null
+            compCdcData = null
+            compCdcEpIn = null
+            compCdcEpOut = null
+        }
+
         val binding = UsbBinding(
             device = device,
             connection = conn,
@@ -339,7 +400,11 @@ object NativeUsbCore {
             dataInterface = dataIface,
             controlInterface = ctrlIface,
             epIn = epIn,
-            epOut = epOut
+            epOut = epOut,
+            companionCdcCtrl = compCdcCtrl,
+            companionCdcData = compCdcData,
+            companionCdcEpIn = compCdcEpIn,
+            companionCdcEpOut = compCdcEpOut
         )
 
         if (protocol == DetectedProtocol.DOWNLOAD_MODE) {
@@ -349,6 +414,9 @@ object NativeUsbCore {
                 Thread.sleep(80)
             } catch (_: InterruptedException) {
             }
+        } else if (protocol == DetectedProtocol.SAMSUNG_AT_MODEM) {
+            binding.clearEndpointHalts()
+            binding.drainStaleRx(maxPackets = 6)
         } else if (protocol == DetectedProtocol.ADB || protocol == DetectedProtocol.FASTBOOT) {
             // Ensure clean DATA0/DATA1 endpoints and flush any leftover packets from previous recovery/sideload sessions
             binding.clearEndpointHalts()

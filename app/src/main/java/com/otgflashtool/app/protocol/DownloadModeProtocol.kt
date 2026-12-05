@@ -654,11 +654,16 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
     private fun sendEndAction(subCmd: Int, description: String, onLog: (String) -> Unit) {
         ensureHandshake(onLog, enhancedSpeed = false)
         onLog(description)
-        writeAll(buildCmd(CMD_END, END_SESSION), timeoutMs = 5000)
-        runCatching { readReply(8, timeoutMs = 5000) }
+        runCatching {
+            writeAll(buildCmd(CMD_END, END_SESSION), timeoutMs = 5000)
+            readReply(8, timeoutMs = 5000)
+        }
         sessionActive = false
-        writeAll(buildCmd(CMD_END, subCmd), timeoutMs = 5000)
-        runCatching { readReply(8, timeoutMs = 8000) }
+        cachedHandshakeInfo = null
+        runCatching {
+            writeAll(buildCmd(CMD_END, subCmd), timeoutMs = 5000)
+            readReply(8, timeoutMs = 8000)
+        }
         onLog("فرمان با موفقیت ارسال شد.")
     }
 

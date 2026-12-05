@@ -482,7 +482,7 @@ class AdbProtocol(
             }
             throw IllegalStateException(
                 "فایل «$fileName» اسکریپت فلش ریکاوری (META-INF/com/google/android/update-binary) را ندارد و TWRP خطای Invalid zip file format می‌دهد!$imgHint\n" +
-                    "• فایل‌های .img را نباید با زیپ معمولی فلش کنید؛ در TWRP از «Install → Install Image» یا در Download Mode به‌صورت .tar استفاده کنید."
+                    "• فایل‌های .img را با بخش «ADB Push» پایین‌تر به گوشی بفرستید و داخل خود TWRP از «Install → Install Image» نصب کنید، یا در Download Mode به‌صورت .tar فلش بزنید."
             )
         }
         onLog("ساختار پکیج فلش‌شدنی تایید شد (META-INF/update-binary) ✅")

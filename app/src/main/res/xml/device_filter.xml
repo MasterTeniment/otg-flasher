@@ -6,8 +6,13 @@
     <usb-device vendor-id="1256" product-id="26113" /> <!-- 0x6601 Legacy Download Mode -->
     <usb-device vendor-id="1256" product-id="26718" /> <!-- 0x685E CDC Modem / Download -->
     <usb-device vendor-id="1256" product-id="26720" /> <!-- 0x6860 MTP + ADB / ACM -->
+    <usb-device vendor-id="1256" product-id="26721" /> <!-- 0x6861 Composite Diag + ACM -->
+    <usb-device vendor-id="1256" product-id="26723" /> <!-- 0x6863 USB Modem + Diag -->
     <usb-device vendor-id="1256" product-id="26724" /> <!-- 0x6864 RNDIS + ADB -->
+    <usb-device vendor-id="1256" product-id="26725" /> <!-- 0x6865 MTP + ACM Modem -->
     <usb-device vendor-id="1256" product-id="26726" /> <!-- 0x6866 Samsung ADB -->
+    <usb-device vendor-id="1256" product-id="26728" /> <!-- 0x6868 Composite ACM + NCM -->
+    <usb-device vendor-id="1256" product-id="26743" /> <!-- 0x6877 Samsung USB Composite -->
     <usb-device vendor-id="1256" product-id="26793" /> <!-- 0x68A9 Exynos Download Mode -->
     <usb-device vendor-id="1256" /> <!-- Catch-all Samsung VID -->
 

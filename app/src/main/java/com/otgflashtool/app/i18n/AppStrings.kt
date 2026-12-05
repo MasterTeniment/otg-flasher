@@ -149,6 +149,23 @@ data class UiStrings(
     val fastbootOemUnlockConfirmBody: String,
     val fastbootOemLockConfirmBody: String,
     val fastbootOemConfirmBtn: String,
+    val fastbootInspectBtn: String,
+    val fastbootFastbootdBtn: String,
+    val fastbootSlotABtn: String,
+    val fastbootSlotBBtn: String,
+    val fastbootProtectedConfirmTitle: String,
+    val fastbootProtectedConfirmBody: (String) -> String,
+    val fastbootProtectedConfirmBtn: String,
+    // Samsung OTG AT Modem & CSC Changer
+    val samCscCardTitle: String,
+    val samCscCardDesc: String,
+    val samCscCodeLabel: String,
+    val samCscReadInfoBtn: String,
+    val samCscChangeBtn: String,
+    val samCscRebootBtn: String,
+    val samCscChangedMsg: (String) -> String,
+    val samCscConfirmTitle: String,
+    val samCscConfirmBody: (String) -> String,
     // Magisk & ADB Sideload toolkit
     val magiskCardTitle: String,
     val magiskCardDesc: String,
@@ -179,6 +196,9 @@ data class UiStrings(
     val guide4Body: String,
     val guide5Title: String,
     val guide5Body: String,
+    val guideFullDlToggleTitle: String,
+    val guideFullDlToggleSubtitle: String,
+    val guideFullDlSections: String,
     // Logs & Bug report
     val logsTitle: (Int) -> String,
     val copyBtn: String,
@@ -354,6 +374,26 @@ object AppStrings {
         fastbootOemUnlockConfirmBody = "دستور رسمی «fastboot flashing unlock» به گوشی مقصد ارسال می‌شود.\n\n• ابتدا باید گزینه OEM unlocking توسط مالک دستگاه در Developer options فعال شده باشد.\n• تایید این عملیات روی صفحه گوشی مقصد باعث پاک شدن کامل اطلاعات (Factory Reset) می‌شود.",
         fastbootOemLockConfirmBody = "دستور رسمی «fastboot flashing lock» به گوشی مقصد ارسال می‌شود.\n\n• فقط روی رام رسمی (Stock) اجرا کنید؛ قفل کردن بوت‌لودر روی رام یا ریکاوری غیررسمی می‌تواند باعث بوت‌لوپ شود و اطلاعات را پاک می‌کند.",
         fastbootOemConfirmBtn = "ارسال دستور",
+        fastbootInspectBtn = "خواندن متغیرها (getvar)",
+        fastbootFastbootdBtn = "Fastbootd",
+        fastbootSlotABtn = "اسلات A",
+        fastbootSlotBBtn = "اسلات B",
+        fastbootProtectedConfirmTitle = "هشدار پارتیشن حساس و حیاتی",
+        fastbootProtectedConfirmBody = { p ->
+            "⚠️ پارتیشن «$p» جزو پارتیشن‌های حیاتی یا اطلاعات شخصی (IMEI / کالیبراسیون / Userdata / FRP) است.\n\nفلش اشتباه این پارتیشن می‌تواند باعث پریدن آنتن، خرابی سنسورها یا پاک شدن کامل اطلاعات شود. آیا از فلش کردن «$p» مطمئن هستید؟"
+        },
+        fastbootProtectedConfirmBtn = "تایید و فلش پارتیشن",
+        samCscCardTitle = "تغییر CSC و اطلاعات مودم سامسونگ (USB AT OTG)",
+        samCscCardDesc = "از طریق درگاه مودم CDC-ACM سامسونگ (بدون نیاز به روت یا کامپیوتر) مشخصات رام، CSC فعال فعلی و تغییر CSC را روی رام‌های Multi-CSC (مثل KSA, XSG, THR, EUR, BTU) اجرا کنید. گوشی مقصد در حالت روشن و با صفحه باز متصل شود.",
+        samCscCodeLabel = "کد ۳ حرفی CSC مقصد (مثلاً XSG, KSA, THR, INS)",
+        samCscReadInfoBtn = "خواندن مشخصات و CSC",
+        samCscChangeBtn = "تغییر CSC با OTG",
+        samCscRebootBtn = "ریبوت (AT+CFUN=1,1)",
+        samCscChangedMsg = { csc -> "تغییر CSC به «$csc» انجام شد ✅ (برای اعمال نهایی گوشی را ریبوت کنید)" },
+        samCscConfirmTitle = "تایید تغییر منطقه (CSC) سامسونگ",
+        samCscConfirmBody = { csc ->
+            "کد CSC هدف به «$csc» تغییر داده می‌شود (ارسال دستورهای AT+SWATD=0 و AT+PRECONFG=2,$csc).\n\n• توجه: کد $csc حتماً باید داخل بسته Multi-CSC فعلی رام گوشی مقصد موجود باشد.\n• برخی دستگاه‌ها پس از تغییر CSC نیاز به ریبوت یا ریست خودکار دارند."
+        },
         magiskCardTitle = "ابزار روت با Magisk (دانلود رسمی، تبدیل به ZIP و Sideload)",
         magiskCardDesc = "Magisk یک ابزار متن‌باز مدیریت روت، ماژول‌ها و Zygisk است. آخرین نسخه رسمی را از گیت‌هاب دانلود کنید؛ معمولاً همین فایل .apk رسمی مستقیماً قابل فلش در TWRP / ADB Sideload است (یا در صورت نیاز می‌توانید آن را به .zip تبدیل کنید، و برای روش دوم boot/init_boot پچ‌شده را با Fastboot فلش بزنید).",
         magiskDownloadBtn = "دریافت آخرین نسخه Magisk از گیت‌هاب",
@@ -394,7 +434,8 @@ object AppStrings {
             "۵) تا پایان پیام PASS! اتصال را قطع نکنید. اگر وسط فلش خطایی رخ داد، گوشی مقصد را با «ولوم پایین + پاور (۷ ثانیه)» ریستارت کرده و مجدد وارد Downloading... شوید.",
         guide4Title = "۵. راهنمای ADB، Fastboot و OEM Unlocking",
         guide4Body = "• برای ADB: در گوشی مقصد USB Debugging را روشن کنید و پس از اتصال، پیغام Allow USB Debugging را روی صفحه گوشی مقصد تایید کنید. سپس می‌توانید با یک کلیک گوشی را به Download Mode، Fastboot یا Recovery ببرید.\n" +
-            "• برای Fastboot: گوشی مقصد را در حالت Fastboot قرار دهید، نام پارتیشن (مثلاً boot یا recovery) و فایل .img را انتخاب کرده و فلش کنید.\n" +
+            "• برای Fastboot: گوشی مقصد را در حالت Fastboot قرار دهید، نام پارتیشن (مثلاً boot یا recovery) و فایل .img را انتخاب کرده و فلش کنید. از دکمه «خواندن متغیرها» برای مشاهده product/slot/fastbootd و از کلیدهای سریع Fastbootd و Slot A/B استفاده کنید.\n" +
+            "• برای تغییر CSC سامسونگ بدون کامپیوتر: گوشی روشن را با کابل OTG وصل کنید (مودم USB Modem / CDC-ACM خودکار شناسایی می‌شود) و از کارت «تغییر CSC و اطلاعات مودم سامسونگ» در تب ADB کد جدید مثل XSG یا KSA را ثبت کنید.\n" +
             "• برای OEM Unlocking رسمی: ابتدا در گوشی مقصد وارد Settings → Developer options شوید و گزینه «OEM unlocking» را با رمز خودتان روشن کنید، سپس گوشی را به Fastboot ببرید و از دکمه «بررسی وضعیت قفل» یا «flashing unlock» استفاده کنید (تایید نهایی روی صفحه گوشی مقصد انجام شده و باعث ریست فکتوری استاندارد اندروید می‌شود).",
         guide5Title = "۶. راهنمای روت با Magisk Manager (تبدیل APK به ZIP، Sideload و Fastboot)",
         guide5Body = "• ویژگی‌های Magisk: مدیریت دسترسی Root برنامه‌ها، نصب ماژول‌های Magisk و قابلیت Zygisk (متن‌باز در گیت‌هاب topjohnwu/Magisk).\n" +
@@ -406,6 +447,44 @@ object AppStrings {
             "• روش ۲ (بدون ریکاوری کاستوم — گوشی‌های جدیدتر با Fastboot):\n" +
             "  فایل boot.img (یا init_boot.img در اندروید ۱۳ به بالا) را داخل برنامه Magisk پچ کنید و سپس فایل magisk_patched را در بخش Fastboot همین برنامه روی پارتیشن boot یا init_boot فلش بزنید.\n" +
             "⚠️ هشدار: روت کردن ممکن است برخی برنامه‌های بانکی را از کار بیندازد یا در صورت فایل اشتباه باعث مشکل بوت شود؛ حتماً قبل از شروع بکاپ تهیه کنید.",
+        guideFullDlToggleTitle = "راهنمای جامع و کامل فلش OTG سامسونگ (ساختار فایل‌ها، A/B، خطاهای رایج و پرسش‌های متداول)",
+        guideFullDlToggleSubtitle = "بخش مرجع کامل — برای باز/بسته کردن جزئیات کامل کلیک کنید",
+        guideFullDlSections = "【 ۱. پیش‌نیازها و محدودیت‌های سخت‌افزاری (Host و Target) 】\n" +
+            "• گوشی میزبان (Host): باید سخت‌افزار USB Host (OTG) را پشتیبانی کند (Android 5.0+ با تایید قابلیت FEATURE_USB_HOST).\n" +
+            "• دستگاه‌های خاص مثل Android TV یا برخی کروم‌بوک‌ها ممکن است دسترسی سطح پایین UsbManager را محدود کنند یا جریان USB کافی نداشته باشند.\n" +
+            "• دستگاه‌های دارای A/B واقعی در سامسونگ (مثل Galaxy A55 و سری S25): این گوشی‌ها دو اسلات پارتیشن دارند؛ حالت «خودکار» یا انتخاب دستی Slot A / Slot B / Both در بخش گزینه‌های پیشرفته را با دقت بررسی کنید.\n" +
+            "• قبل از شروع، حتماً فایل‌های رام را از منابع معتبر دقیقاً مطابق با مدل دستگاه (Model Number مثل SM-A137F) و کد باینری (Bootloader Revision مثل U9/S9) دریافت کنید؛ دانلود رام مدل اشتباه باعث بریک یا SW REV CHECK FAIL می‌شود.\n\n" +
+            "【 ۲. شناخت کامل فایل‌های ۵ فایله رام سامسونگ 】\n" +
+            "• BL (Bootloader): بوت‌لودر سطح پایین و اجزای راه‌انداز اولیه (sboot، param، up_param). معمولاً برای آپدیت‌های جدیدتر ضروری است.\n" +
+            "• AP (System & Kernel): بزرگ‌ترین فایل رام؛ شامل boot.img، init_boot، recovery، super.img (system/vendor/product) و کرنل.\n" +
+            "• CP (Modem / Baseband): فریمور مودم شبکه، آنتن، 4G/5G و برقراری تماس (modem.bin / radio).\n" +
+            "• CSC در مقابل HOME_CSC (بسیار مهم):\n" +
+            "  – CSC_...: فایل منطقه همراه با اسکریپت ریست فکتوری و جدول PIT داخلی؛ فلش این فایل تمام اطلاعات کاربر (Userdata) را پاک می‌کند و برای حل مشکل بوت‌لوپ یا تغییر کامل منطقه پیشنهاد می‌شود.\n" +
+            "  – HOME_CSC_...: فایل منطقه برای آپدیت رام بدون پاک شدن اطلاعات و برنامه‌های کاربر.\n" +
+            "• UMS / USERDATA: مخصوص رام‌های اپراتوری یا پکیج‌های سفارشی کاربر.\n\n" +
+            "【 ۳. آماده‌سازی قبل از فلش و نکات پایداری در پس‌زمینه 】\n" +
+            "• شارژ گوشی مبدا و گوشی مقصد هر دو ترجیحاً بالای ۵۰٪ باشد تا وسط انتقال فایل سنگین AP برق قطع نشود.\n" +
+            "• در تنظیمات باتری گوشی مبدا (Host)، مصرف باتری برنامه را روی «بدون محدودیت» (Unrestricted) بگذارید تا سیستم‌عامل وسط انتقال ۴ تا ۸ گیگابایتی پردازش پس‌زمینه را نبندد (برنامه خودکار از Foreground Service + Keep Screen On استفاده می‌کند).\n" +
+            "• در طول فلش گوشی را تکان ندهید و از تبدیل‌های OTG لق یا کابل‌های فرسوده استفاده نکنید.\n\n" +
+            "【 ۴. گام‌به‌گام ورود به Download Mode و فلش ایمن 】\n" +
+            "۱) گوشی مقصد را کاملاً خاموش کنید.\n" +
+            "۲) کلیدهای «ولوم بالا + ولوم پایین» را هم‌زمان نگه دارید و کابل USB را به گوشی مقصد وصل کنید (در گوشی‌های قدیمی‌تر دارای دکمه Home: کلیدهای Home + ولوم پایین + پاور را هم‌زمان نگه دارید).\n" +
+            "۳) در صفحه هشدار آبی/فیروزه‌ای، یک‌بار «ولوم بالا» (Continue) را بزنید تا وارد محیط Downloading... شوید.\n" +
+            "۴) در برنامه روی «اسکن و اتصال» بزنید و دسترسی USB Host را تایید کنید تا وضعیت Added! نمایش داده شود.\n" +
+            "۵) اسلات‌های BL/AP/CP/CSC را پر کنید؛ تیک بررسی MD5 برای اطمینان از سالم بودن دانلود پیشنهاد می‌شود.\n" +
+            "۶) روی «شروع فلش» بزنید و تا ظاهر شدن پیام سبز PASS! صبر کنید.\n" +
+            "• نکته خروج سریع بدون فایل: اگر گوشی مقصد داخل Download Mode گیر کرده و فقط می‌خواهید خارج شوید، با اسلات‌های خالی مستقیماً دکمه «ریبوت سیستم»، «دانلود مجدد» یا «خاموش کردن» را بزنید.\n\n" +
+            "【 ۵. گزینه‌های پیشرفته و قابلیت‌های ویژه 】\n" +
+            "• حالت سرعت بالا (Enhanced Speed 1MB): سرعت انتقال رام AP را در بوت‌لودرهای Loke v3+ چند برابر می‌کند و در صورت ناسازگاری به‌صورت خودکار به 128KB برمی‌گردد.\n" +
+            "• Re-Partition (دستی با PIT یا خودکار از CSC عادی): فقط زمانی فعال کنید که فایل PIT مطمئنی دارید یا پارتیشن‌بندی دستگاه تغییر کرده است.\n" +
+            "• اسکن و انتخاب پارتیشن‌های خاص: پیش از فلش می‌توانید فقط پارتیشن مورد نیاز (مثلاً فقط boot یا recovery) را از داخل فایل .tar/.tar.md5 تیک بزنید.\n" +
+            "• TFlash: ارسال دستور فلش روی کارت حافظه SD در بوت‌لودرهای خاص قدیمی.\n" +
+            "• فلش هم‌زمان چند دستگاه (USB Hub) و حالت بی‌سیم Wi-Fi TCP 13579 (برای Galaxy Watch در حالت Wireless Download Mode).\n\n" +
+            "【 ۶. عیب‌یابی خطاهای رایج و پرسش‌های متداول (FAQ) 】\n" +
+            "• گوشی شناسایی نمی‌شود؟ جهت کابل OTG را چک کنید (سر OTG فقط به گوشی مبدا)، پورت شارژ را تمیز کنید و در گوشی‌های شیائومی/اوپو/ویوو/ریلمی گزینه «OTG Connection» را در تنظیمات گوشی مبدا روشن نمایید.\n" +
+            "• خطای SW REV. CHECK FAIL (Fused/Binary) روی صفحه گوشی مقصد؟ یعنی باینری (کاراکتر پنجم از آخر ورژن رام، مثلاً U9 یا S8) فایل انتخابی قدیمی‌تر از باینری فعلی گوشی است؛ سامسونگ اجازه دانگرید باینری را نمی‌دهد و باید رام با باینری مساوی یا بالاتر دانلود کنید.\n" +
+            "• خطای KG State / RMM / Prenormal؟ به دلیل قفل امنیتی KnoxGuard/OEM امکان فلش فایل غیررسمی وجود ندارد و فقط باید رام رسمی امضاشده همان مدل فلش شود.\n" +
+            "• توقف روی SetupConnection یا قطع ناگهانی؟ یک‌بار با «ولوم پایین + پاور (۷ تا ۱۰ ثانیه)» گوشی مقصد را ریستارت اجباری کنید، دوباره به Downloading... بروید و گزینه Enhanced Speed 1MB را خاموش کرده و مجدد تست کنید.",
         logsTitle = { n -> "گزارش زنده USB ($n)" },
         copyBtn = "کپی",
         clearBtn = "پاک",
@@ -582,6 +661,26 @@ object AppStrings {
         fastbootOemUnlockConfirmBody = "This sends the standard Android 'fastboot flashing unlock' command to the target device.\n\n• 'OEM unlocking' must already be enabled by the owner in Developer options.\n• Confirming on the target screen wipes all user data (factory reset).",
         fastbootOemLockConfirmBody = "This sends the standard Android 'fastboot flashing lock' command to the target device.\n\n• Only re-lock with stock signed firmware; locking with custom images may cause a bootloop and wipes user data.",
         fastbootOemConfirmBtn = "Send Command",
+        fastbootInspectBtn = "Inspect Vars (getvar)",
+        fastbootFastbootdBtn = "Fastbootd",
+        fastbootSlotABtn = "Slot A",
+        fastbootSlotBBtn = "Slot B",
+        fastbootProtectedConfirmTitle = "Protected / Critical Partition Guard",
+        fastbootProtectedConfirmBody = { p ->
+            "⚠️ Partition '$p' is a critical calibration, identity, or userdata partition (IMEI / EFS / NVRAM / Persist / FRP / Userdata).\n\nFlashing the wrong image to '$p' can erase cellular baseband calibration or user data. Are you sure you want to proceed?"
+        },
+        fastbootProtectedConfirmBtn = "Confirm & Flash",
+        samCscCardTitle = "Samsung OTG CSC Changer & Modem Info (USB AT)",
+        samCscCardDesc = "Inspect device firmware & active CSC or switch region CSC directly over Samsung CDC-ACM USB Modem (no Root or PC needed) across Multi-CSC firmwares (e.g. KSA, XSG, THR, EUR, BTU). Connect target phone powered ON and screen unlocked.",
+        samCscCodeLabel = "Target 3-letter CSC code (e.g. XSG, KSA, THR, INS)",
+        samCscReadInfoBtn = "Read Info & CSC",
+        samCscChangeBtn = "Change CSC (OTG)",
+        samCscRebootBtn = "Reboot (AT+CFUN=1,1)",
+        samCscChangedMsg = { csc -> "CSC changed to '$csc' ✅ (reboot target device to apply fully)" },
+        samCscConfirmTitle = "Confirm Samsung CSC Region Change",
+        samCscConfirmBody = { csc ->
+            "This sends AT+SWATD=0 and AT+PRECONFG=2,$csc to the Samsung USB Modem.\n\n• '$csc' must exist inside the installed Multi-CSC firmware package.\n• Some Samsung devices perform an automatic carrier/CSC reconfiguration or require a reboot afterward."
+        },
         magiskCardTitle = "Magisk Root Toolkit (Official GitHub, APK → ZIP & Sideload)",
         magiskCardDesc = "Magisk is an open-source root management suite supporting root permissions, modules, and Zygisk. Download the latest official release from GitHub; usually the official .apk itself can be flashed directly in TWRP / ADB Sideload (convert to .zip only if needed, or flash patched boot/init_boot via Fastboot).",
         magiskDownloadBtn = "Get Latest Official Magisk (GitHub)",
@@ -622,7 +721,8 @@ object AppStrings {
             "5) Never unplug until PASS! appears. If a flash fails midway, force-reboot the target device (Volume Down + Power for 7s) and re-enter 'Downloading...' before retrying.",
         guide4Title = "5. ADB, Fastboot & OEM Unlocking Guide",
         guide4Body = "• ADB: Enable USB Debugging on the target phone, connect via OTG, and tap 'Allow USB Debugging' on the target screen. You can then reboot straight into Download Mode, Fastboot, or Recovery.\n" +
-            "• Fastboot: Boot the target into Fastboot mode, enter the target partition (e.g. boot or recovery), pick the .img file, and flash.\n" +
+            "• Fastboot: Boot the target into Fastboot mode, enter the target partition (e.g. boot or recovery), pick the .img file, and flash. Use 'Inspect Vars' to inspect product/slot/fastbootd status and quick buttons for Fastbootd & Slot A/B.\n" +
+            "• Samsung OTG CSC Changer: Connect a powered-on Samsung phone via OTG (CDC-ACM Modem is detected automatically) and use the Samsung CSC card in the ADB tab to read device info or switch CSC.\n" +
             "• Official OEM Unlocking: On the target phone go to Settings → Developer options and switch ON 'OEM unlocking' with your PIN/password, then reboot to Fastboot and use 'Check Lock Status' or 'flashing unlock' (confirm on the target phone; Android automatically factory-resets user data for security).",
         guide5Title = "6. Magisk Root Guide (APK → ZIP, ADB Sideload & Fastboot)",
         guide5Body = "• About Magisk: Open-source root manager supporting root permissions, Magisk modules, and Zygisk (github.com/topjohnwu/Magisk).\n" +
@@ -634,6 +734,43 @@ object AppStrings {
             "• Method 2 (No Custom Recovery — Modern Android via Fastboot):\n" +
             "  Patch your stock boot.img (or init_boot.img on Android 13+) inside the Magisk app, then flash magisk_patched.img to 'boot' or 'init_boot' in the Fastboot section above.\n" +
             "⚠️ Warning: Rooting may break banking/Play Integrity apps or cause boot issues if the wrong image is flashed. Always back up important data first.",
+        guideFullDlToggleTitle = "Complete OTG Download Mode Reference Guide (Files, A/B, Pitfalls & FAQ)",
+        guideFullDlToggleSubtitle = "Comprehensive manual — tap to expand or collapse all sections",
+        guideFullDlSections = "[ 1. Requirements & Hardware Limitations (Host & Target) ]\n" +
+            "• Host Device: Must support Android USB Host (OTG) hardware (FEATURE_USB_HOST on Android 5.0+).\n" +
+            "• Non-standard hosts such as Android TV boxes or some Chromebooks may restrict low-level UsbManager access or supply insufficient OTG power.\n" +
+            "• True A/B Samsung Devices (e.g., Galaxy A55, S25 series): These have A/B slots; verify 'Auto', 'Slot A', 'Slot B', or 'Both' carefully under Advanced Options.\n" +
+            "• Always verify that your firmware archive matches the exact target Model Number (e.g., SM-A137F) and Bootloader Binary revision (U/S bit) before downloading or flashing.\n\n" +
+            "[ 2. Understanding Samsung 5-File Firmware Slots ]\n" +
+            "• BL (Bootloader): Low-level bootloader & early boot images (sboot, param, up_param).\n" +
+            "• AP (System & Kernel): Largest archive containing boot.img, init_boot, recovery, super.img (system/vendor/product), and kernel.\n" +
+            "• CP (Modem / Baseband): Cellular radio firmware responsible for signal, calls, and 4G/5G.\n" +
+            "• CSC vs HOME_CSC (Critical Difference):\n" +
+            "  – CSC_...: Carrier/region config plus factory reset & PIT table; wipes user data cleanly (recommended for bootloops or region switches).\n" +
+            "  – HOME_CSC_...: Updates firmware while preserving existing apps and user data.\n" +
+            "• UMS / USERDATA: Optional carrier or custom userdata packages.\n\n" +
+            "[ 3. Preparation & Background Stability ]\n" +
+            "• Keep both host and target batteries above 50% before flashing large AP packages.\n" +
+            "• Set battery optimization for this app to 'Unrestricted' on the host phone so Android does not suspend multi-gigabyte USB transfers (the app also keeps screen awake and runs a Foreground Service).\n" +
+            "• Avoid moving the OTG adapter or using loose cables during flashing.\n\n" +
+            "[ 4. Step-by-Step OTG Download Mode Flow ]\n" +
+            "1) Power off the target phone completely.\n" +
+            "2) Hold Volume Up + Volume Down together while plugging the USB cable into the target phone (older Home-button models: Home + Volume Down + Power).\n" +
+            "3) On the teal warning screen, press Volume Up once (Continue) until 'Downloading...' is shown.\n" +
+            "4) Tap 'Scan & Connect' and grant Android USB Host permission until 'Added!' appears.\n" +
+            "5) Load your BL/AP/CP/CSC slots (keep MD5 Checksum enabled to detect corrupted downloads).\n" +
+            "6) Tap 'Start Flash' and wait until PASS! appears.\n" +
+            "• Quick Exit Tip (Empty Slots): You can leave all firmware slots empty and tap Reboot, Redownload, or Shutdown anytime to cleanly exit Download Mode.\n\n" +
+            "[ 5. Advanced Features (Speed, PIT, Partition Filter, Hub & Wireless) ]\n" +
+            "• Enhanced Speed (1MB packets on Loke v3+): Dramatically speeds up large AP flashes and automatically falls back to 128KB if unsupported.\n" +
+            "• Re-Partition (manual PIT or auto from regular CSC) & TFlash (SD-card target on compatible bootloaders).\n" +
+            "• Inspect & Select Partitions: Cherry-pick individual partitions (e.g., boot or recovery only) from any .tar/.tar.md5 package.\n" +
+            "• Concurrent Multi-Target USB Hub flashing and Wireless Download Mode (Wi-Fi TCP 13579 for Galaxy Watch).\n\n" +
+            "[ 6. Troubleshooting & FAQ ]\n" +
+            "• Device not detected? Check OTG adapter direction (OTG end in Host only), clean ports, and enable 'OTG Connection' in Host Settings (Xiaomi/Oppo/Vivo/Realme).\n" +
+            "• Target screen says 'SW REV. CHECK FAIL'? Your firmware binary revision (5th char from end) is older than what is installed; Samsung blocks bootloader downgrades—flash equal or newer binary.\n" +
+            "• KG State / RMM / Prenormal? Only official stock signed firmware matching the model can be flashed.\n" +
+            "• Stuck on SetupConnection or mid-transfer? Force reboot the target phone (Volume Down + Power for 7–10s), re-enter 'Downloading...', disable Enhanced Speed 1MB if needed, and retry.",
         logsTitle = { n -> "Live USB Hardware Logs ($n)" },
         copyBtn = "Copy",
         clearBtn = "Clear",
