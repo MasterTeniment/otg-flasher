@@ -148,6 +148,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CancellationException
 
 private const val ACTION_USB_PERMISSION = "com.otgflashtool.app.USB_PERMISSION"
 private const val PREFS_NAME = "otg_flashtool_prefs"
@@ -164,7 +165,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.0"
+private const val APP_VERSION_LABEL = "v3.2.1"
 
 data class PickedFile(
     val uri: Uri,
@@ -201,6 +202,9 @@ class MainActivity : ComponentActivity() {
     private var statusMessage by mutableStateOf("")
     private var isStatusError by mutableStateOf(false)
     private var isBusy by mutableStateOf(false)
+    @Volatile
+    private var operationCancelled: Boolean = false
+    private var cancelRequestedUi by mutableStateOf(false)
     private var progressFraction by mutableFloatStateOf(0f)
     private var progressLabel by mutableStateOf("")
     private var hasUsbHostFeature by mutableStateOf(true)
@@ -223,6 +227,18 @@ class MainActivity : ComponentActivity() {
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private fun strings(): UiStrings = AppStrings.of(currentLanguage)
+
+    private fun resetOperationCancellation() {
+        operationCancelled = false
+        cancelRequestedUi = false
+    }
+
+    private fun requestOperationCancellation() {
+        operationCancelled = true
+        cancelRequestedUi = true
+        progressLabel = strings().cancellingLabel
+        addLog("درخواست لغو ایمن عملیات توسط کاربر ثبت شد...")
+    }
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -828,6 +844,7 @@ class MainActivity : ComponentActivity() {
             if (uri != null && adb != null) {
                 val picked = resolvePickedFile(uri)
                 scope.launch {
+                    resetOperationCancellation()
                     isBusy = true
                     progressFraction = 0.01f
                     progressLabel = "APK Install (${picked.name})"
@@ -859,16 +876,25 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     runOnUiThread {
-                                        progressFraction = frac.coerceIn(0f, 1f)
-                                        progressLabel = "${picked.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                        if (!operationCancelled) {
+                                            progressFraction = frac.coerceIn(0f, 1f)
+                                            progressLabel = "${picked.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                        }
                                     }
-                                }
+                                },
+                                isCancelled = { operationCancelled }
                             )
                         }
                         progressFraction = 1f
                         isStatusError = false
                         adbOutput = out.ifBlank { s.adbInstallApkDone(picked.name) }
                         statusMessage = s.adbInstallApkDone(picked.name)
+                    } catch (_: CancellationException) {
+                        addLog(s.operationCancelledMsg)
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isStatusError = false
+                        statusMessage = s.operationCancelledMsg
                     } catch (e: Exception) {
                         addLog("APK install error: ${e.message}")
                         progressFraction = 0f
@@ -877,6 +903,7 @@ class MainActivity : ComponentActivity() {
                         statusMessage = e.message ?: "APK Install Error"
                     } finally {
                         FlashForegroundService.stop(this@MainActivity)
+                        resetOperationCancellation()
                         isBusy = false
                     }
                 }
@@ -890,6 +917,7 @@ class MainActivity : ComponentActivity() {
             pendingApkToZipSource = null
             if (destUri != null && src != null) {
                 scope.launch {
+                    resetOperationCancellation()
                     isBusy = true
                     progressFraction = 0.01f
                     progressLabel = s.magiskConvertBtn
@@ -902,14 +930,19 @@ class MainActivity : ComponentActivity() {
                                     var copied = 0L
                                     val total = maxOf(src.size, 1L)
                                     while (true) {
+                                        if (operationCancelled) {
+                                            throw CancellationException(s.operationCancelledMsg)
+                                        }
                                         val n = input.read(buffer)
                                         if (n <= 0) break
                                         output.write(buffer, 0, n)
                                         copied += n
                                         val frac = (copied.toFloat() / total.toFloat()).coerceIn(0.01f, 1f)
                                         runOnUiThread {
-                                            progressFraction = frac
-                                            progressLabel = "${src.name} -> $targetName (${formatBytes(copied)})"
+                                            if (!operationCancelled) {
+                                                progressFraction = frac
+                                                progressLabel = "${src.name} -> $targetName (${formatBytes(copied)})"
+                                            }
                                         }
                                     }
                                     output.flush()
@@ -922,6 +955,13 @@ class MainActivity : ComponentActivity() {
                         isStatusError = false
                         statusMessage = s.magiskConvertDone(savedZip.name)
                         addLog("Converted Magisk APK -> Flashable ZIP: ${savedZip.name} (${formatBytes(savedZip.size)})")
+                    } catch (_: CancellationException) {
+                        runCatching { contentResolver.delete(destUri, null, null) }
+                        addLog(s.operationCancelledMsg)
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isStatusError = false
+                        statusMessage = s.operationCancelledMsg
                     } catch (e: Exception) {
                         addLog("APK -> ZIP error: ${e.message}")
                         progressFraction = 0f
@@ -929,6 +969,7 @@ class MainActivity : ComponentActivity() {
                         isStatusError = true
                         statusMessage = e.message ?: "APK Conversion Error"
                     } finally {
+                        resetOperationCancellation()
                         isBusy = false
                     }
                 }
@@ -1143,18 +1184,41 @@ class MainActivity : ComponentActivity() {
                             Text(
                                 text = progressLabel.ifBlank { s.processing },
                                 fontSize = 12.sp,
-                                color = Color(0xFFCBD5E1),
+                                color = if (cancelRequestedUi) Color(0xFFFCA5A5) else Color(0xFFCBD5E1),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "${(progressFraction * 100).toInt()}%",
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = Color(0xFF60A5FA)
                             )
+                            if (isBusy) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = { requestOperationCancellation() },
+                                    enabled = !cancelRequestedUi,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = s.cancelBtn,
+                                        tint = Color(0xFFFCA5A5),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = s.cancelBtn,
+                                        fontSize = 11.sp,
+                                        color = Color(0xFFFCA5A5),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                         LinearProgressIndicator(
                             progress = { if (progressFraction > 0f) progressFraction else 0.12f },
@@ -1196,6 +1260,7 @@ class MainActivity : ComponentActivity() {
                     val options = buildCurrentFlashOptions()
 
                     scope.launch {
+                        resetOperationCancellation()
                         isBusy = true
                         progressFraction = 0.01f
                         progressLabel = s.processing
@@ -1233,15 +1298,24 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                         runOnUiThread {
-                                            progressFraction = frac.coerceIn(0f, 1f)
-                                            progressLabel = "$label (${formatBytes(sent)} / ${formatBytes(total)})"
+                                            if (!operationCancelled) {
+                                                progressFraction = frac.coerceIn(0f, 1f)
+                                                progressLabel = "$label (${formatBytes(sent)} / ${formatBytes(total)})"
+                                            }
                                         }
-                                    }
+                                    },
+                                    isCancelled = { operationCancelled }
                                 )
                             }
                             progressFraction = 1f
                             isStatusError = false
                             statusMessage = s.flashPassMsg
+                        } catch (_: CancellationException) {
+                            addLog(s.operationCancelledMsg)
+                            progressFraction = 0f
+                            progressLabel = ""
+                            isStatusError = false
+                            statusMessage = s.operationCancelledMsg
                         } catch (e: Exception) {
                             addLog("Flash error: ${e.message}")
                             progressFraction = 0f
@@ -1250,6 +1324,7 @@ class MainActivity : ComponentActivity() {
                             statusMessage = e.message ?: "Flash Error"
                         } finally {
                             FlashForegroundService.stop(this@MainActivity)
+                            resetOperationCancellation()
                             isBusy = false
                         }
                     }
@@ -1271,6 +1346,7 @@ class MainActivity : ComponentActivity() {
                     val options = buildCurrentFlashOptions()
 
                     scope.launch {
+                        resetOperationCancellation()
                         isBusy = true
                         progressFraction = 0.01f
                         progressLabel = s.flashAllUsbBtn(usbTargets.size)
@@ -1317,13 +1393,19 @@ class MainActivity : ComponentActivity() {
                                                         runOnUiThread {
                                                             multiTargetStatuses[tag] = "$pct% · $label"
                                                             progressMap[tag] = frac
-                                                            val avg = if (progressMap.isNotEmpty()) progressMap.values.average().toFloat() else frac
-                                                            progressFraction = avg.coerceIn(0f, 1f)
-                                                            progressLabel = "${usbTargets.size} Targets · ${(avg * 100).toInt()}%"
+                                                            if (!operationCancelled) {
+                                                                val avg = if (progressMap.isNotEmpty()) progressMap.values.average().toFloat() else frac
+                                                                progressFraction = avg.coerceIn(0f, 1f)
+                                                                progressLabel = "${usbTargets.size} Targets · ${(avg * 100).toInt()}%"
+                                                            }
                                                         }
-                                                    }
+                                                    },
+                                                    isCancelled = { operationCancelled }
                                                 )
                                                 runOnUiThread { multiTargetStatuses[tag] = "PASS!" }
+                                            } catch (_: CancellationException) {
+                                                addLog("[$tag] ${s.operationCancelledMsg}")
+                                                runOnUiThread { multiTargetStatuses[tag] = "Cancelled" }
                                             } catch (e: Exception) {
                                                 val msg = e.message ?: "Error"
                                                 addLog("[$tag] Multi-flash error: $msg")
@@ -1337,7 +1419,12 @@ class MainActivity : ComponentActivity() {
                                 }
                                 failureList
                             }
-                            if (errors.isEmpty()) {
+                            if (operationCancelled) {
+                                progressFraction = 0f
+                                progressLabel = ""
+                                isStatusError = false
+                                statusMessage = s.operationCancelledMsg
+                            } else if (errors.isEmpty()) {
                                 progressFraction = 1f
                                 isStatusError = false
                                 statusMessage = s.flashPassMsg
@@ -1349,6 +1436,7 @@ class MainActivity : ComponentActivity() {
                             }
                         } finally {
                             FlashForegroundService.stop(this@MainActivity)
+                            resetOperationCancellation()
                             isBusy = false
                         }
                     }
@@ -1448,6 +1536,13 @@ class MainActivity : ComponentActivity() {
                             slotFiles.remove(key)
                             scannedPartitions = emptyList()
                             excludedPartitionKeys.clear()
+                        },
+                        onClearAllSlots = {
+                            slotFiles.clear()
+                            customPitFile = null
+                            scannedPartitions = emptyList()
+                            excludedPartitionKeys.clear()
+                            addLog("تمام اسلات‌ها و فایل‌های انتخاب‌شده پاک شدند.")
                         },
                         onReadPit = {
                             val dl = activeDownloadMode ?: return@DownloadModeFourFileTab
@@ -1617,10 +1712,15 @@ class MainActivity : ComponentActivity() {
                                 )
                             )
                         },
+                        onClearRecoveryZip = {
+                            recoveryZipFile = null
+                            addLog("فایل TWRP از انتخاب حذف شد.")
+                        },
                         onDirectFlashRecoveryZip = {
                             val adb = activeAdb ?: return@AdbFastbootTab
                             val zipFile = recoveryZipFile ?: return@AdbFastbootTab
                             scope.launch {
+                                resetOperationCancellation()
                                 isBusy = true
                                 progressFraction = 0.01f
                                 progressLabel = "TWRP Direct Flash (${zipFile.name})"
@@ -1652,16 +1752,25 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                 }
                                                 runOnUiThread {
-                                                    progressFraction = frac.coerceIn(0f, 1f)
-                                                    progressLabel = "${zipFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    if (!operationCancelled) {
+                                                        progressFraction = frac.coerceIn(0f, 1f)
+                                                        progressLabel = "${zipFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    }
                                                 }
-                                            }
+                                            },
+                                            isCancelled = { operationCancelled }
                                         )
                                     }
                                     progressFraction = 1f
                                     isStatusError = false
                                     adbOutput = result.ifBlank { s.twrpFlashDone(zipFile.name) }
                                     statusMessage = s.twrpFlashDone(zipFile.name)
+                                } catch (_: CancellationException) {
+                                    addLog(s.operationCancelledMsg)
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = false
+                                    statusMessage = s.operationCancelledMsg
                                 } catch (e: Exception) {
                                     addLog("TWRP direct flash error: ${e.message}")
                                     progressFraction = 0f
@@ -1670,6 +1779,7 @@ class MainActivity : ComponentActivity() {
                                     statusMessage = e.message ?: "TWRP Flash Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
+                                    resetOperationCancellation()
                                     isBusy = false
                                 }
                             }
@@ -1686,6 +1796,26 @@ class MainActivity : ComponentActivity() {
                                 } catch (e: Exception) {
                                     addLog("TWRP Sideload error: ${e.message}")
                                     statusMessage = e.message ?: "TWRP Sideload Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onCancelTwrpSideload = {
+                            val adb = activeAdb ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    val out = withContext(Dispatchers.IO) {
+                                        adb.cancelSideloadWait { addLog(it) }
+                                    }
+                                    adbOutput = out
+                                    isStatusError = false
+                                    statusMessage = s.twrpCancelSideloadDone
+                                } catch (e: Exception) {
+                                    addLog("Cancel Sideload error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Cancel Sideload Error"
                                 } finally {
                                     isBusy = false
                                 }
@@ -1714,11 +1844,17 @@ class MainActivity : ComponentActivity() {
                         adbPushRemotePath = adbPushRemotePath,
                         onAdbPushRemotePathChange = { adbPushRemotePath = it },
                         onPickAdbPushFile = { adbPushPicker.launch(arrayOf("*/*")) },
+                        onClearAdbPushFile = {
+                            adbPushFile = null
+                            adbPushRemotePath = "/sdcard/Download/"
+                            addLog("فایل ADB Push از انتخاب حذف شد.")
+                        },
                         onSendAdbPush = {
                             val adb = activeAdb ?: return@AdbFastbootTab
                             val srcFile = adbPushFile ?: return@AdbFastbootTab
                             val remotePath = adbPushRemotePath.trim().ifBlank { "/sdcard/Download/${srcFile.name}" }
                             scope.launch {
+                                resetOperationCancellation()
                                 isBusy = true
                                 progressFraction = 0.01f
                                 progressLabel = "ADB Push (${srcFile.name})"
@@ -1750,15 +1886,24 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                 }
                                                 runOnUiThread {
-                                                    progressFraction = frac.coerceIn(0f, 1f)
-                                                    progressLabel = "${srcFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    if (!operationCancelled) {
+                                                        progressFraction = frac.coerceIn(0f, 1f)
+                                                        progressLabel = "${srcFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    }
                                                 }
-                                            }
+                                            },
+                                            isCancelled = { operationCancelled }
                                         )
                                     }
                                     progressFraction = 1f
                                     isStatusError = false
                                     statusMessage = s.adbPushDone(remotePath)
+                                } catch (_: CancellationException) {
+                                    addLog(s.operationCancelledMsg)
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = false
+                                    statusMessage = s.operationCancelledMsg
                                 } catch (e: Exception) {
                                     addLog("ADB Push error: ${e.message}")
                                     progressFraction = 0f
@@ -1767,6 +1912,7 @@ class MainActivity : ComponentActivity() {
                                     statusMessage = e.message ?: "ADB Push Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
+                                    resetOperationCancellation()
                                     isBusy = false
                                 }
                             }
@@ -1785,6 +1931,10 @@ class MainActivity : ComponentActivity() {
                         fastbootInfo = fastbootInfo,
                         onFastbootPartitionChange = { fastbootPartition = it },
                         onPickFastbootFile = { fastbootPicker.launch(arrayOf("*/*")) },
+                        onClearFastbootFile = {
+                            fastbootFile = null
+                            addLog("فایل ایمیج Fastboot از انتخاب حذف شد.")
+                        },
                         onInspectFastbootVars = {
                             val fb = activeFastboot ?: return@AdbFastbootTab
                             scope.launch {
@@ -1808,6 +1958,7 @@ class MainActivity : ComponentActivity() {
                             val file = fastbootFile ?: return@AdbFastbootTab
                             val part = fastbootPartition.trim().ifBlank { "boot" }
                             scope.launch {
+                                resetOperationCancellation()
                                 isBusy = true
                                 progressFraction = 0.01f
                                 progressLabel = s.notifFastbootTitle(part)
@@ -1840,15 +1991,24 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                 }
                                                 runOnUiThread {
-                                                    progressFraction = frac.coerceIn(0f, 1f)
-                                                    progressLabel = "$part (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    if (!operationCancelled) {
+                                                        progressFraction = frac.coerceIn(0f, 1f)
+                                                        progressLabel = "$part (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    }
                                                 }
-                                            }
+                                            },
+                                            isCancelled = { operationCancelled }
                                         )
                                     }
                                     progressFraction = 1f
                                     isStatusError = false
                                     statusMessage = s.fastbootFlashDone(part)
+                                } catch (_: CancellationException) {
+                                    addLog(s.operationCancelledMsg)
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = false
+                                    statusMessage = s.operationCancelledMsg
                                 } catch (e: Exception) {
                                     addLog("Fastboot error: ${e.message}")
                                     progressFraction = 0f
@@ -1857,6 +2017,7 @@ class MainActivity : ComponentActivity() {
                                     statusMessage = e.message ?: "Fastboot Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
+                                    resetOperationCancellation()
                                     isBusy = false
                                 }
                             }
@@ -1964,10 +2125,15 @@ class MainActivity : ComponentActivity() {
                                 )
                             )
                         },
+                        onClearSideloadZip = {
+                            sideloadZipFile = null
+                            addLog("فایل Sideload از انتخاب حذف شد.")
+                        },
                         onStartSideload = {
                             val adb = activeAdb ?: return@AdbFastbootTab
                             val zipFile = sideloadZipFile ?: return@AdbFastbootTab
                             scope.launch {
+                                resetOperationCancellation()
                                 isBusy = true
                                 progressFraction = 0.01f
                                 progressLabel = "ADB Sideload (${zipFile.name})"
@@ -1999,15 +2165,24 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                 }
                                                 runOnUiThread {
-                                                    progressFraction = frac.coerceIn(0f, 1f)
-                                                    progressLabel = "${zipFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    if (!operationCancelled) {
+                                                        progressFraction = frac.coerceIn(0f, 1f)
+                                                        progressLabel = "${zipFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                    }
                                                 }
-                                            }
+                                            },
+                                            isCancelled = { operationCancelled }
                                         )
                                     }
                                     progressFraction = 1f
                                     isStatusError = false
                                     statusMessage = s.sideloadDoneMsg
+                                } catch (_: CancellationException) {
+                                    addLog(s.operationCancelledMsg)
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = false
+                                    statusMessage = s.operationCancelledMsg
                                 } catch (e: Exception) {
                                     addLog("ADB Sideload error: ${e.message}")
                                     progressFraction = 0f
@@ -2016,6 +2191,7 @@ class MainActivity : ComponentActivity() {
                                     statusMessage = e.message ?: "ADB Sideload Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
+                                    resetOperationCancellation()
                                     isBusy = false
                                 }
                             }
@@ -2411,6 +2587,7 @@ class MainActivity : ComponentActivity() {
         onPickSlot: (String) -> Unit,
         onToggleSlot: (String, Boolean) -> Unit,
         onClearSlot: (String) -> Unit,
+        onClearAllSlots: () -> Unit,
         onReadPit: () -> Unit,
         onInspectPartitions: () -> Unit,
         onRebootDevice: () -> Unit,
@@ -2445,7 +2622,41 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(text = s.slotsTitle, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = s.slotsTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (slotFiles.isNotEmpty() || customPitFile != null) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            OutlinedButton(
+                                onClick = onClearAllSlots,
+                                enabled = !isBusy,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = s.clearAllFilesBtn,
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = s.clearAllFilesBtn,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFFCA5A5),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                     Text(text = s.slotsDesc, fontSize = 12.sp, color = Color(0xFF94A3B8))
 
                     FIRMWARE_SLOTS.forEach { slotMeta ->
@@ -3012,13 +3223,16 @@ class MainActivity : ComponentActivity() {
         onAdbReboot: (String) -> Unit,
         recoveryZipFile: PickedFile?,
         onPickRecoveryZip: () -> Unit,
+        onClearRecoveryZip: () -> Unit,
         onDirectFlashRecoveryZip: () -> Unit,
         onStartTwrpSideload: () -> Unit,
+        onCancelTwrpSideload: () -> Unit,
         onWipeRecoveryCache: () -> Unit,
         adbPushFile: PickedFile?,
         adbPushRemotePath: String,
         onAdbPushRemotePathChange: (String) -> Unit,
         onPickAdbPushFile: () -> Unit,
+        onClearAdbPushFile: () -> Unit,
         onSendAdbPush: () -> Unit,
         onPickAndInstallApk: () -> Unit,
         fastbootFile: PickedFile?,
@@ -3026,6 +3240,7 @@ class MainActivity : ComponentActivity() {
         fastbootInfo: FastbootDeviceInfo?,
         onFastbootPartitionChange: (String) -> Unit,
         onPickFastbootFile: () -> Unit,
+        onClearFastbootFile: () -> Unit,
         onInspectFastbootVars: () -> Unit,
         onFastbootFlash: () -> Unit,
         onFastbootCommand: (String) -> Unit,
@@ -3039,6 +3254,7 @@ class MainActivity : ComponentActivity() {
         onDownloadMagisk: () -> Unit,
         onConvertMagiskApkToZip: () -> Unit,
         onPickSideloadZip: () -> Unit,
+        onClearSideloadZip: () -> Unit,
         onStartSideload: () -> Unit
     ) {
         val adbReady = activeAdb != null && !isBusy
@@ -3196,12 +3412,13 @@ class MainActivity : ComponentActivity() {
                     )
 
                     if (isSideloadMode) {
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(Color(0xFF451A03).copy(alpha = 0.75f), RoundedCornerShape(10.dp))
                                 .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
                                 text = s.twrpSideloadActiveNotice,
@@ -3209,22 +3426,58 @@ class MainActivity : ComponentActivity() {
                                 color = Color(0xFFFDE68A),
                                 lineHeight = 16.sp
                             )
+                            OutlinedButton(
+                                onClick = onCancelTwrpSideload,
+                                enabled = adbReady,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = s.twrpCancelSideloadBtn,
+                                    tint = Color(0xFFFCD34D),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = s.twrpCancelSideloadBtn,
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFFCD34D),
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
 
-                    OutlinedButton(
-                        onClick = onPickRecoveryZip,
-                        enabled = !isBusy,
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = recoveryZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.twrpPickZipBtn,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        OutlinedButton(
+                            onClick = onPickRecoveryZip,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = recoveryZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.twrpPickZipBtn,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (recoveryZipFile != null && !isBusy) {
+                            IconButton(onClick = onClearRecoveryZip) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = s.clearBtn,
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
 
                     Button(
@@ -3269,19 +3522,35 @@ class MainActivity : ComponentActivity() {
                         color = Color(0xFF93C5FD)
                     )
 
-                    OutlinedButton(
-                        onClick = onPickAdbPushFile,
-                        enabled = !isBusy,
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = adbPushFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.adbPushPickBtn,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        OutlinedButton(
+                            onClick = onPickAdbPushFile,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = adbPushFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.adbPushPickBtn,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (adbPushFile != null && !isBusy) {
+                            IconButton(onClick = onClearAdbPushFile) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = s.clearBtn,
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
 
                     OutlinedTextField(
@@ -3343,17 +3612,34 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    OutlinedButton(
-                        onClick = onPickFastbootFile,
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = fastbootFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.fastbootPickImg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        OutlinedButton(
+                            onClick = onPickFastbootFile,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = fastbootFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.fastbootPickImg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (fastbootFile != null && !isBusy) {
+                            IconButton(onClick = onClearFastbootFile) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = s.clearBtn,
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
 
                     Row(
@@ -3785,19 +4071,35 @@ class MainActivity : ComponentActivity() {
                         color = Color(0xFF60A5FA)
                     )
 
-                    OutlinedButton(
-                        onClick = onPickSideloadZip,
-                        enabled = !isBusy,
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = sideloadZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.sideloadPickZip,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        OutlinedButton(
+                            onClick = onPickSideloadZip,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = sideloadZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.sideloadPickZip,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (sideloadZipFile != null && !isBusy) {
+                            IconButton(onClick = onClearSideloadZip) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = s.clearBtn,
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
 
                     Button(
@@ -3808,6 +4110,29 @@ class MainActivity : ComponentActivity() {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(s.sideloadFlashBtn, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    if (isSideloadMode) {
+                        OutlinedButton(
+                            onClick = onCancelTwrpSideload,
+                            enabled = adbReady,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = s.twrpCancelSideloadBtn,
+                                tint = Color(0xFFFCD34D),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = s.twrpCancelSideloadBtn,
+                                fontSize = 12.sp,
+                                color = Color(0xFFFCD34D),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

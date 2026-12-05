@@ -5,6 +5,7 @@ import android.net.Uri
 import com.otgflashtool.app.usb.UsbBinding
 import java.io.BufferedInputStream
 import java.util.Locale
+import java.util.concurrent.CancellationException
 import kotlin.math.min
 
 data class FastbootResult(
@@ -210,9 +211,12 @@ class FastbootProtocol(private val binding: UsbBinding) {
         fileName: String,
         fileSize: Long,
         onLog: (String) -> Unit,
-        onProgress: (sent: Long, total: Long) -> Unit
+        onProgress: (sent: Long, total: Long) -> Unit,
+        isCancelled: () -> Boolean = { false }
     ) {
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
         validateImageForFastboot(resolver, uri, fileName, onLog)
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
         val hexSize = "%08x".format(Locale.US, fileSize)
         onLog("fastboot > download:$hexSize")
         val dlResp = sendCommand("download:$hexSize")
@@ -225,6 +229,10 @@ class FastbootProtocol(private val binding: UsbBinding) {
             val buf = ByteArray(16384) // Safe Android USBFS max buffer size (16 KiB)
             var sentTotal = 0L
             while (sentTotal < fileSize) {
+                if (isCancelled()) {
+                    onLog("لغو ایمن انتقال Fastboot پیش از شروع دستور flash:$partition — حافظه گوشی تغییر نکرد ✅")
+                    throw CancellationException("عملیات توسط کاربر لغو شد.")
+                }
                 val want = min(buf.size.toLong(), fileSize - sentTotal).toInt()
                 val read = input.read(buf, 0, want)
                 if (read <= 0) break
@@ -242,6 +250,11 @@ class FastbootProtocol(private val binding: UsbBinding) {
         val dlDone = readPacket(30000)
         if (!dlDone.startsWith("OKAY")) {
             throw IllegalStateException("تایید دریافت داده ناموفق بود: $dlDone")
+        }
+
+        if (isCancelled()) {
+            onLog("لغو ایمن پیش از اجرای flash:$partition — پارتیشن تغییر نکرد ✅")
+            throw CancellationException("عملیات توسط کاربر لغو شد.")
         }
 
         onLog("fastboot > flash:$partition")

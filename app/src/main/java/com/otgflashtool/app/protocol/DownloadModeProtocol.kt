@@ -12,6 +12,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CancellationException
 import kotlin.math.ceil
 import kotlin.math.min
 
@@ -884,9 +885,11 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
     private fun verifyTarMd5IfPresent(
         resolver: ContentResolver,
         slot: DownloadModeSlotInput,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        isCancelled: () -> Boolean = { false }
     ) {
         if (!slot.fileName.lowercase().endsWith(".tar.md5")) return
+        if (isCancelled()) throw CancellationException("بررسی/فلش توسط کاربر لغو شد.")
         val pfd = runCatching { resolver.openFileDescriptor(slot.uri, "r") }.getOrNull() ?: return
         pfd.use { fd ->
             FileInputStream(fd.fileDescriptor).use { fis ->
@@ -918,6 +921,7 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
                 val buf = ByteArray(256 * 1024)
                 var remaining = dataLimit
                 while (remaining > 0L) {
+                    if (isCancelled()) throw CancellationException("بررسی MD5 توسط کاربر لغو شد.")
                     val want = min(buf.size.toLong(), remaining).toInt()
                     val r = fis.read(buf, 0, want)
                     if (r <= 0) break
@@ -1155,18 +1159,25 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
         pit: List<PitEntry>,
         options: DownloadModeFlashOptions,
         onLog: (String) -> Unit,
-        onProgress: (sent: Long, total: Long, label: String) -> Unit
+        onProgress: (sent: Long, total: Long, label: String) -> Unit,
+        isCancelled: () -> Boolean = { false }
     ) {
         if (slots.isEmpty()) {
             throw IllegalStateException("هیچ فایلی در اسلات‌های BL / AP / CP / CSC / UMS انتخاب نشده است.")
         }
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
 
         if (options.verifyMd5) {
             onLog("بررسی صحت فایل‌های .tar.md5 پیش از شروع فلش...")
-            slots.forEach { verifyTarMd5IfPresent(resolver, it, onLog) }
+            slots.forEach { verifyTarMd5IfPresent(resolver, it, onLog, isCancelled) }
         }
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
 
         ensureHandshake(onLog, enhancedSpeed = options.enhancedSpeed)
+        if (isCancelled()) {
+            runCatching { endSessionOnly(onLog) }
+            throw CancellationException("عملیات پیش از شروع فلش توسط کاربر لغو شد.")
+        }
 
         if (options.tflash) {
             onLog("فعال‌سازی حالت TFlash (فلش روی کارت حافظه SD گوشی مقصد)...")
@@ -1216,6 +1227,10 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
         if (plan.isEmpty()) {
             throw IllegalStateException("هیچ پارتیشن فعالی برای فلش باقی نمانده است.")
         }
+        if (isCancelled()) {
+            runCatching { endSessionOnly(onLog) }
+            throw CancellationException("عملیات پیش از ارسال داده فلش توسط کاربر لغو شد.")
+        }
 
         val totalUncompressedBytes = plan.sumOf { it.uncompressedSize }
         onLog(
@@ -1231,6 +1246,11 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
         var totalSent = 0L
 
         for (item in plan) {
+            if (isCancelled()) {
+                onLog("توقف ایمن پیش از شروع پارتیشن ${item.pitEntry.partitionName} — بستن امن نشست Download Mode...")
+                runCatching { endSessionOnly(onLog) }
+                throw CancellationException("عملیات فلش توسط کاربر لغو شد.")
+            }
             val pitEntry = item.pitEntry
             val label = "[${item.slot.slotKey}] ${pitEntry.partitionName}"
             // Follow Heimdall FlashAction.cpp strictly: destination comes from the phone's own PIT binaryType!
