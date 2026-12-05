@@ -159,7 +159,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.1.0"
+private const val APP_VERSION_LABEL = "v3.1.1"
 
 data class PickedFile(
     val uri: Uri,
@@ -1522,7 +1522,12 @@ class MainActivity : ComponentActivity() {
                         recoveryZipFile = recoveryZipFile,
                         onPickRecoveryZip = {
                             recoveryDirectZipPicker.launch(
-                                arrayOf("application/zip", "application/octet-stream", "*/*")
+                                arrayOf(
+                                    "application/zip",
+                                    "application/vnd.android.package-archive",
+                                    "application/octet-stream",
+                                    "*/*"
+                                )
                             )
                         },
                         onDirectFlashRecoveryZip = {
@@ -1769,6 +1774,7 @@ class MainActivity : ComponentActivity() {
                             sideloadZipPicker.launch(
                                 arrayOf(
                                     "application/zip",
+                                    "application/vnd.android.package-archive",
                                     "application/octet-stream",
                                     "*/*"
                                 )
@@ -3268,6 +3274,21 @@ class MainActivity : ComponentActivity() {
                         Icon(Icons.Default.Transform, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(s.magiskConvertBtn, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF064E3B).copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+                            .border(1.dp, Color(0xFF10B981).copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = s.magiskConvertNote,
+                            fontSize = 11.sp,
+                            color = Color(0xFFA7F3D0),
+                            lineHeight = 16.sp
+                        )
                     }
 
                     HorizontalDivider(color = Color(0xFF1F2937))

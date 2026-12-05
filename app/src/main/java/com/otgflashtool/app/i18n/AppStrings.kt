@@ -153,6 +153,7 @@ data class UiStrings(
     val magiskCardDesc: String,
     val magiskDownloadBtn: String,
     val magiskConvertBtn: String,
+    val magiskConvertNote: String,
     val magiskConvertDone: (String) -> String,
     val magiskInvalidApkError: String,
     val sideloadTitle: String,
@@ -352,9 +353,10 @@ object AppStrings {
         fastbootOemLockConfirmBody = "دستور رسمی «fastboot flashing lock» به گوشی مقصد ارسال می‌شود.\n\n• فقط روی رام رسمی (Stock) اجرا کنید؛ قفل کردن بوت‌لودر روی رام یا ریکاوری غیررسمی می‌تواند باعث بوت‌لوپ شود و اطلاعات را پاک می‌کند.",
         fastbootOemConfirmBtn = "ارسال دستور",
         magiskCardTitle = "ابزار روت با Magisk (دانلود رسمی، تبدیل به ZIP و Sideload)",
-        magiskCardDesc = "Magisk یک ابزار متن‌باز مدیریت روت، ماژول‌ها و Zygisk است. آخرین نسخه رسمی را از گیت‌هاب دانلود کنید، فایل .apk را به .zip قابل فلش در ریکاوری کاستوم تبدیل کنید و از طریق ADB Sideload فلش بزنید (یا boot/init_boot پچ‌شده را با Fastboot فلش کنید).",
+        magiskCardDesc = "Magisk یک ابزار متن‌باز مدیریت روت، ماژول‌ها و Zygisk است. آخرین نسخه رسمی را از گیت‌هاب دانلود کنید؛ معمولاً همین فایل .apk رسمی مستقیماً قابل فلش در TWRP / ADB Sideload است (یا در صورت نیاز می‌توانید آن را به .zip تبدیل کنید، و برای روش دوم boot/init_boot پچ‌شده را با Fastboot فلش بزنید).",
         magiskDownloadBtn = "دریافت آخرین نسخه Magisk از گیت‌هاب",
         magiskConvertBtn = "تبدیل Magisk.apk به فایل فلش‌شدنی (.zip)",
+        magiskConvertNote = "💡 نکته: معمولاً برای فایل فلش‌شدنی نیازی نیست Magisk را از .apk به .zip تبدیل کنید؛ همین .apk بودن برای فلش کردن در بیشتر ریکاوری‌های کاستوم (TWRP / OrangeFox) و ADB Sideload کفایت می‌کند. این دکمه فقط زمانی لازم است که ریکاوری قدیمی باشد و فایل‌های .apk را نمایش ندهد.",
         magiskConvertDone = { name -> "فایل فلش‌شدنی $name با موفقیت ساخته شد" },
         magiskInvalidApkError = "فایل انتخاب‌شده یک APK/ZIP معتبر نیست (هدر PK یافت نشد).",
         sideloadTitle = "فلش ZIP در ریکاوری کاستوم (ADB Sideload)",
@@ -397,8 +399,8 @@ object AppStrings {
             "• پیش‌نیاز مهم: نصب فایل APK به‌تنهایی گوشی را روت نمی‌کند! بوت‌لودر گوشی مقصد حتماً باید آنلاک باشد و روش نصب به ریکاوری یا نسخه اندروید دستگاه بستگی دارد.\n" +
             "• روش ۱ (دارای ریکاوری کاستوم مثل TWRP / OrangeFox):\n" +
             "  ۱) از تب ADB دکمه «دریافت آخرین نسخه Magisk از گیت‌هاب» را بزنید و فایل Magisk-vXX.X.apk را دانلود کنید.\n" +
-            "  ۲) دکمه «تبدیل Magisk.apk به فایل فلش‌شدنی (.zip)» را بزنید تا نسخه .zip آماده شود.\n" +
-            "  ۳) گوشی مقصد را به ریکاوری کاستوم ببرید (حالت ADB Sideload) و با کابل OTG از بخش «ADB Sideload» داخل همین برنامه فایل زیپ را فلش کنید (یا داخل TWRP انتخاب و فلش نمایید).\n" +
+            "  ۲) 💡 نکته مهم: معمولاً برای فایل فلش‌شدنی نیازی به تبدیل Magisk از .apk به .zip نیست و همین .apk بودن برای فلش کردن در TWRP، OrangeFox و ADB Sideload کفایت می‌کند. تبدیل به .zip فقط برای ریکاوری‌های قدیمی‌تری است که پسوند .apk را نشان نمی‌دهند.\n" +
+            "  ۳) گوشی مقصد را به ریکاوری کاستوم ببرید و از بخش «فلش مستقیم در TWRP» یا «ADB Sideload» داخل همین برنامه فایل .apk (یا .zip تبدیل‌شده) را فلش کنید.\n" +
             "• روش ۲ (بدون ریکاوری کاستوم — گوشی‌های جدیدتر با Fastboot):\n" +
             "  فایل boot.img (یا init_boot.img در اندروید ۱۳ به بالا) را داخل برنامه Magisk پچ کنید و سپس فایل magisk_patched را در بخش Fastboot همین برنامه روی پارتیشن boot یا init_boot فلش بزنید.\n" +
             "⚠️ هشدار: روت کردن ممکن است برخی برنامه‌های بانکی را از کار بیندازد یا در صورت فایل اشتباه باعث مشکل بوت شود؛ حتماً قبل از شروع بکاپ تهیه کنید.",
@@ -578,9 +580,10 @@ object AppStrings {
         fastbootOemLockConfirmBody = "This sends the standard Android 'fastboot flashing lock' command to the target device.\n\n• Only re-lock with stock signed firmware; locking with custom images may cause a bootloop and wipes user data.",
         fastbootOemConfirmBtn = "Send Command",
         magiskCardTitle = "Magisk Root Toolkit (Official GitHub, APK → ZIP & Sideload)",
-        magiskCardDesc = "Magisk is an open-source root management suite supporting root permissions, modules, and Zygisk. Download the latest official release from GitHub, convert .apk into a custom-recovery flashable .zip, and flash via ADB Sideload (or flash patched boot/init_boot in Fastboot).",
+        magiskCardDesc = "Magisk is an open-source root management suite supporting root permissions, modules, and Zygisk. Download the latest official release from GitHub; usually the official .apk itself can be flashed directly in TWRP / ADB Sideload (convert to .zip only if needed, or flash patched boot/init_boot via Fastboot).",
         magiskDownloadBtn = "Get Latest Official Magisk (GitHub)",
         magiskConvertBtn = "Convert Magisk.apk to Flashable .zip",
+        magiskConvertNote = "💡 Tip: Usually you do NOT need to convert Magisk.apk to .zip — keeping it as .apk is already enough for flashing in most custom recoveries (TWRP / OrangeFox) and ADB Sideload. Only convert to .zip if an older recovery hides .apk files.",
         magiskConvertDone = { name -> "Flashable $name saved successfully" },
         magiskInvalidApkError = "Selected file is not a valid APK/ZIP archive (missing PK signature).",
         sideloadTitle = "Custom Recovery Flash (ADB Sideload .zip)",
@@ -623,8 +626,8 @@ object AppStrings {
             "• Important: Simply installing the Magisk APK does NOT root the phone. Your target bootloader must be unlocked, and installation depends on your device/recovery.\n" +
             "• Method 1 (Custom Recovery e.g. TWRP / OrangeFox):\n" +
             "  1) Tap 'Get Latest Official Magisk (GitHub)' in the ADB tab to download the latest Magisk-vXX.X.apk.\n" +
-            "  2) Tap 'Convert Magisk.apk to Flashable .zip' to export a valid .zip archive.\n" +
-            "  3) Boot the target phone into Custom Recovery → ADB Sideload mode, then flash the .zip directly from this app's ADB Sideload section (or install inside TWRP).\n" +
+            "  2) 💡 Important Tip: Usually you do NOT need to convert Magisk from .apk to .zip — keeping it as .apk is already enough for flashing in TWRP, OrangeFox, and ADB Sideload. Only convert to .zip if an older recovery cannot list .apk files.\n" +
+            "  3) Boot the target phone into Custom Recovery and flash the .apk (or converted .zip) directly via 'Direct TWRP Install' or 'ADB Sideload' inside this app.\n" +
             "• Method 2 (No Custom Recovery — Modern Android via Fastboot):\n" +
             "  Patch your stock boot.img (or init_boot.img on Android 13+) inside the Magisk app, then flash magisk_patched.img to 'boot' or 'init_boot' in the Fastboot section above.\n" +
             "⚠️ Warning: Rooting may break banking/Play Integrity apps or cause boot issues if the wrong image is flashed. Always back up important data first.",
