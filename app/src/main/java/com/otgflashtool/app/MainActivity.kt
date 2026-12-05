@@ -351,7 +351,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setAutoCheckUpdates(enabled: Boolean) {
+    private fun persistAutoCheckUpdates(enabled: Boolean) {
         autoCheckUpdates = enabled
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -1837,7 +1837,7 @@ class MainActivity : ComponentActivity() {
                         selectedLanguage = currentLanguage,
                         onSelectLanguage = { setAppLanguage(it, markInitialChosen = true) },
                         autoCheckUpdates = autoCheckUpdates,
-                        onAutoCheckUpdatesChange = { setAutoCheckUpdates(it) },
+                        onAutoCheckUpdatesChange = { persistAutoCheckUpdates(it) },
                         isCheckingUpdate = isCheckingUpdate,
                         updateCheckResult = updateCheckResult,
                         updateCheckError = updateCheckError,
