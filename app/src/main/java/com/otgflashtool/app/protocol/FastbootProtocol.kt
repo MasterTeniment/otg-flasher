@@ -128,6 +128,28 @@ class FastbootProtocol(private val binding: UsbBinding) {
         )
     }
 
+    fun enterEdl(onLog: (String) -> Unit) {
+        onLog("fastboot > oem edl")
+        val oemResp = runCatching { sendCommand("oem edl", timeoutMs = 8000) }.getOrNull()
+        if (oemResp != null && oemResp.status == "OKAY") {
+            oemResp.infoLines.forEach { onLog("INFO: $it") }
+            onLog("OKAY — دستگاه وارد حالت Qualcomm EDL (9008) شد.")
+            return
+        }
+        if (oemResp != null) {
+            onLog("پاسخ oem edl: ${oemResp.status} (${oemResp.message}) — تلاش با reboot-edl...")
+        }
+        onLog("fastboot > reboot-edl")
+        val rbResp = sendCommand("reboot-edl", timeoutMs = 8000)
+        rbResp.infoLines.forEach { onLog("INFO: $it") }
+        if (rbResp.status != "OKAY") {
+            throw IllegalStateException(
+                "بوت‌لودر ورود به EDL را نپذیرفت (${rbResp.message}) — در برخی مدل‌های شیائومی/کوالکام نیاز به آنلاک بوت‌لودر یا تست‌پوینت است."
+            )
+        }
+        onLog("OKAY — دستور reboot-edl اجرا شد.")
+    }
+
     fun validateImageForFastboot(
         resolver: ContentResolver,
         uri: Uri,

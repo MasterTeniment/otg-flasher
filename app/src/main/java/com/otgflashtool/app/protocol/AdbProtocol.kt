@@ -314,6 +314,61 @@ class AdbProtocol(
     }
 
     /**
+     * Reboots the target into Android Safe Mode:
+     * - Inside Custom Recovery (`recovery::`) or rooted Android (`su`), sets `persist.sys.safemode = 1` and reboots.
+     * - On non-rooted stock Android where SELinux restricts `persist.sys.safemode`, triggers the system Power Menu
+     *   (`KEYCODE_POWER --longpress`) so the user can hold "Power off" for Safe Mode, and returns `"safemode_prompted_nonroot"`.
+     */
+    fun rebootToSafeMode(onLog: (String) -> Unit): String {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در صفحه ADB Sideload امکان تغییر به حالت امن نیست؛ ابتدا Sideload را لغو کنید.")
+        }
+        onLog("تلاش برای ورود به حالت امن (Safe Mode) روی گوشی مقصد...")
+        if (adbMode == "recovery") {
+            val recOut = shell(
+                "(ls /data/property >/dev/null 2>&1 || mount /data >/dev/null 2>&1); " +
+                    "if resetprop persist.sys.safemode 1 >/dev/null 2>&1; then echo OK_REC; " +
+                    "elif setprop persist.sys.safemode 1 >/dev/null 2>&1; then echo OK_REC; " +
+                    "elif [ -d /data/property ]; then printf '1' > /data/property/persist.sys.safemode && chmod 0600 /data/property/persist.sys.safemode && echo OK_REC; " +
+                    "else echo FAIL_REC; fi",
+                timeoutMs = 8000
+            )
+            if (recOut.contains("OK_REC")) {
+                onLog("فلگ حالت امن (persist.sys.safemode=1) در ریکاوری ثبت شد ✅ — در حال ریبوت به Safe Mode...")
+                reboot("")
+                return "safemode_rebooted"
+            }
+            throw IllegalStateException(
+                "امکان ثبت فلگ Safe Mode در ریکاوری نبود (ممکن است /data رمزگذاری‌شده باشد؛ ابتدا از ریکاوری رمزگشایی کنید یا هنگام بوت دکمه ولوم پایین را نگه دارید)."
+            )
+        } else {
+            val sysOut = shell(
+                "if setprop persist.sys.safemode 1 >/dev/null 2>&1; then echo OK_SETPROP; " +
+                    "elif su -c 'setprop persist.sys.safemode 1' >/dev/null 2>&1; then echo OK_SU; " +
+                    "else echo NON_ROOT; fi",
+                timeoutMs = 8000
+            )
+            if (sysOut.contains("OK_SETPROP") || sysOut.contains("OK_SU")) {
+                onLog("فلگ حالت امن (persist.sys.safemode=1) تنظیم شد ✅ — در حال ریبوت به Safe Mode...")
+                reboot("")
+                return "safemode_rebooted"
+            }
+            runCatching {
+                shell(
+                    "input keyevent --longpress 26 >/dev/null 2>&1 || cmd power global-action >/dev/null 2>&1",
+                    timeoutMs = 4000
+                )
+            }
+            onLog(
+                "گوشی مقصد روت نیست و SELinux تغییر مستقیم persist.sys.safemode را محدود کرده است؛ " +
+                    "منوی پاور روی صفحه گوشی باز شد — انگشت خود را روی «خاموش کردن / Power off» نگه دارید تا گزینه Safe Mode ظاهر شود، " +
+                    "یا هنگام روشن شدن روی لوگو دکمه «ولوم پایین» را نگه دارید."
+            )
+            return "safemode_prompted_nonroot"
+        }
+    }
+
+    /**
      * Pushes any file URI to [remotePath] via the standard ADB `sync:` protocol (SEND/DATA/DONE).
      * Works seamlessly in Custom Recovery (TWRP / OrangeFox -> `/sdcard/...` or `/tmp/...`) and booted Android.
      */

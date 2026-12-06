@@ -122,6 +122,11 @@ data class UiStrings(
     val adbRunShellBtn: String,
     val adbEmptyOutput: String,
     val adbRebootSent: (String) -> String,
+    val adbRestartBtn: String,
+    val adbEdlBtn: String,
+    val adbSafeModeBtn: String,
+    val adbSafeModeSentMsg: String,
+    val adbSafeModeNonRootMsg: String,
     val twrpCardTitle: String,
     val twrpCardDesc: String,
     val twrpSideloadActiveNotice: String,
@@ -162,6 +167,12 @@ data class UiStrings(
     val fastbootProtectedConfirmTitle: String,
     val fastbootProtectedConfirmBody: (String) -> String,
     val fastbootProtectedConfirmBtn: String,
+    val fastbootRecoveryBtn: String,
+    val fastbootBootloaderBtn: String,
+    val fastbootEdlBtn: String,
+    val edlConfirmTitle: String,
+    val edlConfirmBody: String,
+    val edlConfirmBtn: String,
     // Samsung OTG AT Modem & CSC Changer
     val samCscCardTitle: String,
     val samCscCardDesc: String,
@@ -353,6 +364,11 @@ object AppStrings {
         adbRunShellBtn = "اجرای دستور Shell",
         adbEmptyOutput = "(خروجی خالی)",
         adbRebootSent = { t -> "دستور انتقال به $t ارسال شد" },
+        adbRestartBtn = "ریبوت سیستم",
+        adbEdlBtn = "EDL (9008)",
+        adbSafeModeBtn = "حالت امن",
+        adbSafeModeSentMsg = "دستور ورود به حالت امن (Safe Mode) ارسال شد ✅",
+        adbSafeModeNonRootMsg = "منوی پاور روی گوشی مقصد باز شد؛ «خاموش کردن» را نگه دارید تا Safe Mode بیاید (گوشی غیرروت است).",
         twrpCardTitle = "فلش و انتقال مستقیم در ریکاوری کاستوم (TWRP / OrangeFox)",
         twrpCardDesc = "وقتی گوشی مقصد داخل منوی اصلی ریکاوری کاستوم (حالت recovery::) است، بدون نیاز به وارد شدن به Sideload فایل فلش‌شدنی (مثل Magisk، رام کاستوم یا GApps) را مستقیماً به گوشی بفرستید و نصب کنید یا هر فایلی را از طریق ADB Push منتقل کنید.",
         twrpSideloadActiveNotice = "⚠️ گوشی اکنون در حالت ADB Sideload است؛ دکمه‌های نصب مستقیم TWRP و ADB Push تا زمان زدن Cancel Sideload روی گوشی غیرفعال هستند. می‌توانید فایل را از کارت «ADB Sideload» در پایین بفرستید.",
@@ -395,6 +411,12 @@ object AppStrings {
             "⚠️ پارتیشن «$p» جزو پارتیشن‌های حیاتی یا اطلاعات شخصی (IMEI / کالیبراسیون / Userdata / FRP) است.\n\nفلش اشتباه این پارتیشن می‌تواند باعث پریدن آنتن، خرابی سنسورها یا پاک شدن کامل اطلاعات شود. آیا از فلش کردن «$p» مطمئن هستید؟"
         },
         fastbootProtectedConfirmBtn = "تایید و فلش پارتیشن",
+        fastbootRecoveryBtn = "Recovery",
+        fastbootBootloaderBtn = "Bootloader",
+        fastbootEdlBtn = "EDL (9008)",
+        edlConfirmTitle = "ورود به حالت Qualcomm EDL (9008)",
+        edlConfirmBody = "دستور ورود به حالت اضطراری Qualcomm EDL 9008 به گوشی مقصد ارسال می‌شود.\n\n• در حالت EDL صفحه گوشی مقصد کاملاً سیاه می‌شود و روشن نمی‌ماند.\n• برای خروج از EDL (در صورت نیاز)، دکمه پاور را ۱۰ تا ۱۵ ثانیه نگه دارید.\n• توجه: در برخی مدل‌های جدید شیائومی و کوالکام ورود نرم‌افزاری به EDL بدون آنلاک بوت‌لودر یا تست‌پوینت مسدود است.",
+        edlConfirmBtn = "ورود به EDL",
         samCscCardTitle = "تغییر CSC و اطلاعات مودم سامسونگ (USB AT OTG)",
         samCscCardDesc = "از طریق درگاه مودم CDC-ACM سامسونگ (بدون نیاز به روت یا کامپیوتر) مشخصات رام، CSC فعال فعلی و تغییر CSC را روی رام‌های Multi-CSC (مثل KSA, XSG, THR, EUR, BTU) اجرا کنید. گوشی مقصد در حالت روشن و با صفحه باز متصل شود.",
         samCscCodeLabel = "کد ۳ حرفی CSC مقصد (مثلاً XSG, KSA, THR, INS)",
@@ -445,8 +467,8 @@ object AppStrings {
             "۴) قابلیت‌های پیشرفته: حالت سرعت بالا (1MB در Loke v3+)، بررسی خودکار MD5، انتخاب پارتیشن‌های خاص یا اسلات A/B واقعی (A55/S25)، حالت TFlash، Re-Partition دستی یا هوشمند از CSC، و انتخاب وضعیت پایانی (ریبوت، دانلود مجدد، خاموش یا ماندن).\n" +
             "۵) تا پایان پیام PASS! اتصال را قطع نکنید. اگر وسط فلش خطایی رخ داد، گوشی مقصد را با «ولوم پایین + پاور (۷ ثانیه)» ریستارت کرده و مجدد وارد Downloading... شوید.",
         guide4Title = "۵. راهنمای ADB، Fastboot و OEM Unlocking",
-        guide4Body = "• برای ADB: در گوشی مقصد USB Debugging را روشن کنید و پس از اتصال، پیغام Allow USB Debugging را روی صفحه گوشی مقصد تایید کنید. سپس می‌توانید با یک کلیک گوشی را به Download Mode، Fastboot یا Recovery ببرید.\n" +
-            "• برای Fastboot: گوشی مقصد را در حالت Fastboot قرار دهید، نام پارتیشن (مثلاً boot یا recovery) و فایل .img را انتخاب کرده و فلش کنید. از دکمه «خواندن متغیرها» برای مشاهده product/slot/fastbootd و از کلیدهای سریع Fastbootd و Slot A/B استفاده کنید.\n" +
+        guide4Body = "• برای ADB: در گوشی مقصد USB Debugging را روشن کنید و پس از اتصال، پیغام Allow USB Debugging را روی صفحه گوشی مقصد تایید کنید. سپس می‌توانید با یک کلیک گوشی را ریستارت کنید یا به Download Mode، Fastboot، Recovery، حالت Qualcomm EDL (9008) و حالت امن (Safe Mode) ببرید.\n" +
+            "• برای Fastboot: گوشی مقصد را در حالت Fastboot قرار دهید، نام پارتیشن (مثلاً boot یا recovery) و فایل .img را انتخاب کرده و فلش کنید. از دکمه «خواندن متغیرها» برای مشاهده product/slot/fastbootd و از کلیدهای سریع Fastbootd، Recovery، Bootloader، EDL و Slot A/B استفاده کنید.\n" +
             "• برای تغییر CSC سامسونگ بدون کامپیوتر: گوشی روشن را با کابل OTG وصل کنید (مودم USB Modem / CDC-ACM خودکار شناسایی می‌شود) و از کارت «تغییر CSC و اطلاعات مودم سامسونگ» در تب ADB کد جدید مثل XSG یا KSA را ثبت کنید.\n" +
             "• برای OEM Unlocking رسمی: ابتدا در گوشی مقصد وارد Settings → Developer options شوید و گزینه «OEM unlocking» را با رمز خودتان روشن کنید، سپس گوشی را به Fastboot ببرید و از دکمه «بررسی وضعیت قفل» یا «flashing unlock» استفاده کنید (تایید نهایی روی صفحه گوشی مقصد انجام شده و باعث ریست فکتوری استاندارد اندروید می‌شود).",
         guide5Title = "۶. راهنمای روت با Magisk Manager (تبدیل APK به ZIP، Sideload و Fastboot)",
@@ -646,6 +668,11 @@ object AppStrings {
         adbRunShellBtn = "Run Shell Command",
         adbEmptyOutput = "(empty output)",
         adbRebootSent = { t -> "Reboot command sent to: $t" },
+        adbRestartBtn = "Restart",
+        adbEdlBtn = "EDL (9008)",
+        adbSafeModeBtn = "Safe Mode",
+        adbSafeModeSentMsg = "Safe Mode reboot command sent ✅",
+        adbSafeModeNonRootMsg = "Target power menu opened — long-press 'Power off' for Safe Mode (target is non-rooted).",
         twrpCardTitle = "Custom Recovery (TWRP / OrangeFox) Direct OTG Flash & Push",
         twrpCardDesc = "When the target phone is inside Custom Recovery (recovery:: mode), push and install a flashable package (.zip / Magisk .apk) directly without entering Sideload, or transfer any file via ADB Push.",
         twrpSideloadActiveNotice = "⚠️ Target is currently in ADB Sideload mode; Direct TWRP Install & ADB Push are disabled until you tap Cancel Sideload on the phone, or scroll down to flash via ADB Sideload.",
@@ -688,6 +715,12 @@ object AppStrings {
             "⚠️ Partition '$p' is a critical calibration, identity, or userdata partition (IMEI / EFS / NVRAM / Persist / FRP / Userdata).\n\nFlashing the wrong image to '$p' can erase cellular baseband calibration or user data. Are you sure you want to proceed?"
         },
         fastbootProtectedConfirmBtn = "Confirm & Flash",
+        fastbootRecoveryBtn = "Recovery",
+        fastbootBootloaderBtn = "Bootloader",
+        fastbootEdlBtn = "EDL (9008)",
+        edlConfirmTitle = "Enter Qualcomm EDL Mode (9008)",
+        edlConfirmBody = "This sends the command to enter Qualcomm Emergency Download (EDL / QDLoader 9008) mode.\n\n• The target phone screen will turn completely black.\n• To exit EDL if needed, hold the Power button for 10–15 seconds.\n• Note: Newer Qualcomm/Xiaomi bootloaders may block software EDL unless the bootloader is unlocked or hardware test points are used.",
+        edlConfirmBtn = "Enter EDL",
         samCscCardTitle = "Samsung OTG CSC Changer & Modem Info (USB AT)",
         samCscCardDesc = "Inspect device firmware & active CSC or switch region CSC directly over Samsung CDC-ACM USB Modem (no Root or PC needed) across Multi-CSC firmwares (e.g. KSA, XSG, THR, EUR, BTU). Connect target phone powered ON and screen unlocked.",
         samCscCodeLabel = "Target 3-letter CSC code (e.g. XSG, KSA, THR, INS)",
@@ -738,8 +771,8 @@ object AppStrings {
             "4) Advanced features: 1MB Enhanced Speed (Loke v3+), automatic .tar.md5 checksum validation, individual partition & Real A/B slot selection (A55/S25), TFlash SD card mode, manual/CSC-auto PIT Re-Partition, and 4 post-flash actions (Reboot, Redownload, Shutdown, Stay).\n" +
             "5) Never unplug until PASS! appears. If a flash fails midway, force-reboot the target device (Volume Down + Power for 7s) and re-enter 'Downloading...' before retrying.",
         guide4Title = "5. ADB, Fastboot & OEM Unlocking Guide",
-        guide4Body = "• ADB: Enable USB Debugging on the target phone, connect via OTG, and tap 'Allow USB Debugging' on the target screen. You can then reboot straight into Download Mode, Fastboot, or Recovery.\n" +
-            "• Fastboot: Boot the target into Fastboot mode, enter the target partition (e.g. boot or recovery), pick the .img file, and flash. Use 'Inspect Vars' to inspect product/slot/fastbootd status and quick buttons for Fastbootd & Slot A/B.\n" +
+        guide4Body = "• ADB: Enable USB Debugging on the target phone, connect via OTG, and tap 'Allow USB Debugging' on the target screen. You can then restart normally or reboot straight into Download Mode, Fastboot, Recovery, Qualcomm EDL (9008), or Safe Mode.\n" +
+            "• Fastboot: Boot the target into Fastboot mode, enter the target partition (e.g. boot or recovery), pick the .img file, and flash. Use 'Inspect Vars' to inspect product/slot/fastbootd status and quick buttons for Fastbootd, Recovery, Bootloader, EDL, and Slot A/B.\n" +
             "• Samsung OTG CSC Changer: Connect a powered-on Samsung phone via OTG (CDC-ACM Modem is detected automatically) and use the Samsung CSC card in the ADB tab to read device info or switch CSC.\n" +
             "• Official OEM Unlocking: On the target phone go to Settings → Developer options and switch ON 'OEM unlocking' with your PIN/password, then reboot to Fastboot and use 'Check Lock Status' or 'flashing unlock' (confirm on the target phone; Android automatically factory-resets user data for security).",
         guide5Title = "6. Magisk Root Guide (APK → ZIP, ADB Sideload & Fastboot)",

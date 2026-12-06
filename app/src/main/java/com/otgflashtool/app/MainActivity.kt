@@ -165,7 +165,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.1"
+private const val APP_VERSION_LABEL = "v3.2.2"
 
 data class PickedFile(
     val uri: Uri,
@@ -1687,15 +1687,41 @@ class MainActivity : ComponentActivity() {
                         },
                         onAdbReboot = { target ->
                             val adb = activeAdb ?: return@AdbFastbootTab
+                            val targetLabel = target.ifBlank { s.adbRestartBtn }
                             scope.launch {
                                 isBusy = true
                                 try {
-                                    addLog("ADB reboot -> $target")
+                                    addLog("ADB reboot -> ${target.ifBlank { "system" }}")
                                     withContext(Dispatchers.IO) { adb.reboot(target) }
-                                    statusMessage = s.adbRebootSent(target)
+                                    isStatusError = false
+                                    statusMessage = s.adbRebootSent(targetLabel)
                                 } catch (e: Exception) {
                                     addLog("ADB Reboot error: ${e.message}")
+                                    isStatusError = true
                                     statusMessage = e.message ?: "ADB Reboot Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onAdbRebootSafeMode = {
+                            val adb = activeAdb ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    val outcome = withContext(Dispatchers.IO) {
+                                        adb.rebootToSafeMode { addLog(it) }
+                                    }
+                                    isStatusError = false
+                                    statusMessage = if (outcome == "safemode_rebooted") {
+                                        s.adbSafeModeSentMsg
+                                    } else {
+                                        s.adbSafeModeNonRootMsg
+                                    }
+                                } catch (e: Exception) {
+                                    addLog("ADB Safe Mode error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Safe Mode Error"
                                 } finally {
                                     isBusy = false
                                 }
@@ -2037,6 +2063,23 @@ class MainActivity : ComponentActivity() {
                                     addLog("Fastboot command error: ${e.message}")
                                     isStatusError = true
                                     statusMessage = e.message ?: "Fastboot Command Error"
+                                } finally {
+                                    isBusy = false
+                                }
+                            }
+                        },
+                        onFastbootEnterEdl = {
+                            val fb = activeFastboot ?: return@AdbFastbootTab
+                            scope.launch {
+                                isBusy = true
+                                try {
+                                    withContext(Dispatchers.IO) { fb.enterEdl { addLog(it) } }
+                                    isStatusError = false
+                                    statusMessage = s.adbRebootSent("EDL (9008)")
+                                } catch (e: Exception) {
+                                    addLog("Fastboot EDL error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Fastboot EDL Error"
                                 } finally {
                                     isBusy = false
                                 }
@@ -3221,6 +3264,7 @@ class MainActivity : ComponentActivity() {
         adbOutput: String,
         onRunAdbShell: () -> Unit,
         onAdbReboot: (String) -> Unit,
+        onAdbRebootSafeMode: () -> Unit,
         recoveryZipFile: PickedFile?,
         onPickRecoveryZip: () -> Unit,
         onClearRecoveryZip: () -> Unit,
@@ -3244,6 +3288,7 @@ class MainActivity : ComponentActivity() {
         onInspectFastbootVars: () -> Unit,
         onFastbootFlash: () -> Unit,
         onFastbootCommand: (String) -> Unit,
+        onFastbootEnterEdl: () -> Unit,
         samCscCode: String,
         onSamCscCodeChange: (String) -> Unit,
         samAtInfo: SamsungAtDeviceInfo?,
@@ -3262,6 +3307,7 @@ class MainActivity : ComponentActivity() {
         val isRecoveryMode = adbMode.equals("recovery", ignoreCase = true)
         val fbReady = activeFastboot != null && !isBusy
         val samAtReady = activeAtModem != null && !isBusy
+        var pendingEdlTarget by remember { mutableStateOf<String?>(null) }
 
         Column(
             modifier = Modifier
@@ -3314,20 +3360,12 @@ class MainActivity : ComponentActivity() {
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Button(
-                            onClick = { onAdbReboot("download") },
+                            onClick = { onAdbReboot("") },
                             enabled = adbReady && !isSideloadMode,
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Download", fontSize = 11.sp, maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = { onAdbReboot("bootloader") },
-                            enabled = adbReady && !isSideloadMode,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Fastboot", fontSize = 11.sp, maxLines = 1)
+                            Text(s.adbRestartBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         OutlinedButton(
                             onClick = { onAdbReboot("recovery") },
@@ -3335,7 +3373,45 @@ class MainActivity : ComponentActivity() {
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Recovery", fontSize = 11.sp, maxLines = 1)
+                            Text("Recovery", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { onAdbReboot("download") },
+                            enabled = adbReady && !isSideloadMode,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Download", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onAdbReboot("bootloader") },
+                            enabled = adbReady && !isSideloadMode,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Fastboot", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { pendingEdlTarget = "adb" },
+                            enabled = adbReady && !isSideloadMode,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.adbEdlBtn, fontSize = 11.sp, maxLines = 1, color = Color(0xFFFBBF24), overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onAdbRebootSafeMode,
+                            enabled = adbReady && !isSideloadMode,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.adbSafeModeBtn, fontSize = 11.sp, maxLines = 1, color = Color(0xFF34D399), overflow = TextOverflow.Ellipsis)
                         }
                     }
 
@@ -3767,6 +3843,76 @@ class MainActivity : ComponentActivity() {
                         ) {
                             Text(s.fastbootSlotBBtn, fontSize = 10.sp, maxLines = 1)
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onFastbootCommand("reboot-recovery") },
+                            enabled = fbReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.fastbootRecoveryBtn, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { onFastbootCommand("reboot-bootloader") },
+                            enabled = fbReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.fastbootBootloaderBtn, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { pendingEdlTarget = "fastboot" },
+                            enabled = fbReady,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.fastbootEdlBtn, fontSize = 10.sp, maxLines = 1, color = Color(0xFFFBBF24), overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    if (pendingEdlTarget != null) {
+                        val edlSource = pendingEdlTarget!!
+                        AlertDialog(
+                            onDismissRequest = { pendingEdlTarget = null },
+                            containerColor = Color(0xFF111827),
+                            titleContentColor = Color.White,
+                            textContentColor = Color(0xFFCBD5E1),
+                            icon = {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = Color(0xFFFBBF24),
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            },
+                            title = { Text(s.edlConfirmTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+                            text = { Text(s.edlConfirmBody, fontSize = 12.sp, lineHeight = 19.sp) },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        pendingEdlTarget = null
+                                        if (edlSource == "fastboot") {
+                                            onFastbootEnterEdl()
+                                        } else {
+                                            onAdbReboot("edl")
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706))
+                                ) {
+                                    Text(s.edlConfirmBtn)
+                                }
+                            },
+                            dismissButton = {
+                                OutlinedButton(onClick = { pendingEdlTarget = null }) {
+                                    Text(s.closeBtn)
+                                }
+                            }
+                        )
                     }
 
                     HorizontalDivider(color = Color(0xFF1F2937))
