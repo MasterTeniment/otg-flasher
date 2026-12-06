@@ -137,6 +137,8 @@ import com.otgflashtool.app.usb.DetectedProtocol
 import com.otgflashtool.app.usb.NativeUsbCore
 import com.otgflashtool.app.usb.UsbBinding
 import com.otgflashtool.app.util.BugReportBuilder
+import com.otgflashtool.app.util.SafTreeBrowser
+import com.otgflashtool.app.util.SafTreeFileEntry
 import com.otgflashtool.app.util.UpdateCheckResult
 import com.otgflashtool.app.util.UpdateChecker
 import kotlinx.coroutines.Dispatchers
@@ -165,7 +167,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.5"
+private const val APP_VERSION_LABEL = "v3.2.6"
 
 data class PickedFile(
     val uri: Uri,
@@ -264,8 +266,18 @@ class MainActivity : ComponentActivity() {
                         if (alreadyBound) {
                             addLog("External USB device attached (session already active): ${NativeUsbCore.describeDevice(device)}")
                         } else {
-                            addLog("External USB device attached: ${NativeUsbCore.describeDevice(device)}")
-                            requestPermissionAndConnect(device)
+                            val desc = NativeUsbCore.describeDevice(device)
+                            val proto = NativeUsbCore.detectProtocol(device)
+                            addLog("External USB device attached: $desc [$proto]")
+                            if (proto == DetectedProtocol.USB_MASS_STORAGE) {
+                                addLog("فلش مموری USB شناسایی شد ($desc) — کابل OTG سالم است ✅ (درایور سیستمی usb-storage برای دسترسی SAF فعال نگه داشته شد)")
+                                if (activeBinding == null && activeDownloadMode == null) {
+                                    isStatusError = false
+                                    statusMessage = strings().usbMassStorageStatus(desc)
+                                }
+                            } else {
+                                requestPermissionAndConnect(device)
+                            }
                         }
                     }
                 }
@@ -479,12 +491,37 @@ class MainActivity : ComponentActivity() {
             if (list.isEmpty() && !hasActive) {
                 statusMessage = if (hasUsbHostFeature) ui.usbNoDevice else ui.usbNoHostWarning
             } else if (!hasActive) {
-                statusMessage = ui.usbDevicesFound(list.size)
+                val allStorage = list.all { NativeUsbCore.detectProtocol(it) == DetectedProtocol.USB_MASS_STORAGE }
+                if (allStorage) {
+                    isStatusError = false
+                    statusMessage = ui.usbMassStorageStatus(NativeUsbCore.describeDevice(list.first()))
+                } else {
+                    statusMessage = ui.usbDevicesFound(list.size)
+                }
             }
         }
     }
 
+    private fun usbConnectPriority(device: UsbDevice): Int = when (NativeUsbCore.detectProtocol(device)) {
+        DetectedProtocol.DOWNLOAD_MODE -> 0
+        DetectedProtocol.FASTBOOT -> 1
+        DetectedProtocol.ADB -> 2
+        DetectedProtocol.SAMSUNG_AT_MODEM -> 3
+        DetectedProtocol.EDL_9008 -> 4
+        DetectedProtocol.MTK_BROM -> 5
+        DetectedProtocol.MTP_ONLY -> 6
+        DetectedProtocol.USB_MASS_STORAGE -> 7
+        DetectedProtocol.UNKNOWN -> 8
+    }
+
     private fun requestPermissionAndConnect(device: UsbDevice) {
+        if (NativeUsbCore.detectProtocol(device) == DetectedProtocol.USB_MASS_STORAGE) {
+            val desc = NativeUsbCore.describeDevice(device)
+            addLog("فلش مموری USB شناسایی شد ($desc) — برای خواندن فایل‌های فلش بدون قطع شدن درایور usb-storage از مرورگر SAF استفاده کنید.")
+            isStatusError = false
+            statusMessage = strings().usbMassStorageStatus(desc)
+            return
+        }
         if (usbManager.hasPermission(device)) {
             connectToDevice(device)
         } else {
@@ -768,6 +805,8 @@ class MainActivity : ComponentActivity() {
         var adbPushRemotePath by remember { mutableStateOf("/sdcard/Download/") }
         var pendingApkToZipSource by remember { mutableStateOf<PickedFile?>(null) }
         var samCscInput by remember { mutableStateOf("XSG") }
+        var showSafBrowserDialog by remember { mutableStateOf(false) }
+        var safBrowserEntries by remember { mutableStateOf<List<SafTreeFileEntry>>(emptyList()) }
 
         val notifPermissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -1089,6 +1128,102 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+
+        val safFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+            if (treeUri != null) {
+                scope.launch {
+                    isBusy = true
+                    progressFraction = 0.25f
+                    progressLabel = s.usbBrowseFlashBtn
+                    try {
+                        val entries = withContext(Dispatchers.IO) {
+                            SafTreeBrowser.listFirmwareFiles(contentResolver, treeUri)
+                        }
+                        safBrowserEntries = entries
+                        showSafBrowserDialog = true
+                        addLog("SAF Browser: ${entries.size} فایل قابل فلش در مسیر/فلش USB پیدا شد.")
+                    } catch (e: Exception) {
+                        addLog("SAF folder read error: ${e.message}")
+                        isStatusError = true
+                        statusMessage = e.message ?: "SAF Folder Error"
+                    } finally {
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isBusy = false
+                    }
+                }
+            }
+        }
+
+        if (showSafBrowserDialog) {
+            SafFlashBrowserDialog(
+                s = s,
+                entries = safBrowserEntries,
+                onPickAnotherFolder = {
+                    showSafBrowserDialog = false
+                    safFolderPicker.launch(null)
+                },
+                onAutoLoadSamsungSlots = {
+                    val order = listOf("BL", "AP", "CP", "CSC", "UMS", "PIT")
+                    var count = 0
+                    for (slotKey in order) {
+                        val matches = safBrowserEntries.filter { it.detectedSlot == slotKey }
+                        val chosen = if (slotKey == "CSC") {
+                            matches.firstOrNull { it.isHomeCsc } ?: matches.firstOrNull()
+                        } else {
+                            matches.firstOrNull()
+                        }
+                        if (chosen != null) {
+                            val picked = PickedFile(chosen.uri, chosen.name, chosen.size, enabled = true)
+                            if (slotKey == "PIT") {
+                                customPitFile = picked
+                                repartitionMode = true
+                            } else {
+                                slotFiles[slotKey] = picked
+                            }
+                            count++
+                        }
+                    }
+                    scannedPartitions = emptyList()
+                    excludedPartitionKeys.clear()
+                    showSafBrowserDialog = false
+                    isStatusError = false
+                    statusMessage = s.safBrowserAutoFillDone(count)
+                    addLog("SAF Auto-Fill: $count فایل رام سامسونگ از فلش/پوشه بارگذاری شد ✅")
+                },
+                onAssignEntry = { entry, targetSlot ->
+                    val picked = PickedFile(entry.uri, entry.name, entry.size, enabled = true)
+                    when (targetSlot) {
+                        "BL", "AP", "CP", "CSC", "UMS" -> {
+                            slotFiles[targetSlot] = picked
+                            scannedPartitions = emptyList()
+                            excludedPartitionKeys.clear()
+                        }
+                        "PIT" -> {
+                            customPitFile = picked
+                            repartitionMode = true
+                        }
+                        "TWRP" -> recoveryZipFile = picked
+                        "SIDELOAD" -> sideloadZipFile = picked
+                        "FASTBOOT" -> {
+                            fastbootFile = picked
+                            if (entry.name.contains("recovery", ignoreCase = true) || entry.name.contains("twrp", ignoreCase = true)) {
+                                recoveryRestoreFile = picked
+                                fastbootPartition = "recovery"
+                            } else if (entry.name.contains("init_boot", ignoreCase = true)) {
+                                fastbootPartition = "init_boot"
+                            } else if (entry.name.contains("boot", ignoreCase = true)) {
+                                fastbootPartition = "boot"
+                            }
+                        }
+                    }
+                    isStatusError = false
+                    statusMessage = s.safBrowserLoadSlotDone(entry.name, targetSlot)
+                    addLog("SAF Load [$targetSlot]: ${entry.name} (${formatBytes(entry.size)})")
+                },
+                onDismiss = { showSafBrowserDialog = false }
+            )
         }
 
         // Step 1 on first launch: Language Selection Dialog (Persian / English)
@@ -1569,9 +1704,16 @@ class MainActivity : ComponentActivity() {
 
                 when (selectedTab) {
                     0 -> DownloadModeFourFileTab(
-                        usbStatusHeader = { UsbConnectionCard(s = s, enhancedSpeed = enhancedSpeed) },
+                        usbStatusHeader = {
+                            UsbConnectionCard(
+                                s = s,
+                                enhancedSpeed = enhancedSpeed,
+                                onBrowseUsbFlash = { safFolderPicker.launch(null) }
+                            )
+                        },
                         s = s,
                         slotFiles = slotFiles,
+                        onBrowseUsbFlash = { safFolderPicker.launch(null) },
                         postFlashRebootMode = postFlashRebootMode,
                         onPostFlashRebootModeChange = { postFlashRebootMode = it },
                         verifyMd5 = verifyMd5,
@@ -1744,7 +1886,13 @@ class MainActivity : ComponentActivity() {
                     )
 
                     1 -> AdbFastbootTab(
-                        usbStatusHeader = { UsbConnectionCard(s = s, enhancedSpeed = enhancedSpeed) },
+                        usbStatusHeader = {
+                            UsbConnectionCard(
+                                s = s,
+                                enhancedSpeed = enhancedSpeed,
+                                onBrowseUsbFlash = { safFolderPicker.launch(null) }
+                            )
+                        },
                         s = s,
                         adbMode = adbModeState,
                         adbCommand = adbCommand,
@@ -2591,7 +2739,11 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun UsbConnectionCard(s: UiStrings, enhancedSpeed: Boolean) {
+    private fun UsbConnectionCard(
+        s: UiStrings,
+        enhancedSpeed: Boolean,
+        onBrowseUsbFlash: () -> Unit
+    ) {
         val connected = activeBinding != null || activeDownloadMode != null
         var showWireless by remember { mutableStateOf(false) }
 
@@ -2634,9 +2786,16 @@ class MainActivity : ComponentActivity() {
                         Button(
                             onClick = {
                                 refreshUsbDevices()
-                                val first = attachedDevices.firstOrNull()
-                                if (first != null) {
-                                    requestPermissionAndConnect(first)
+                                val best = attachedDevices.minByOrNull { usbConnectPriority(it) }
+                                if (best != null) {
+                                    if (NativeUsbCore.detectProtocol(best) == DetectedProtocol.USB_MASS_STORAGE) {
+                                        val desc = NativeUsbCore.describeDevice(best)
+                                        isStatusError = false
+                                        statusMessage = s.usbMassStorageStatus(desc)
+                                        onBrowseUsbFlash()
+                                    } else {
+                                        requestPermissionAndConnect(best)
+                                    }
                                 } else {
                                     addLog("OTG scan: no device attached (plug OTG adapter into host phone, regular cable into target phone).")
                                 }
@@ -2656,7 +2815,7 @@ class MainActivity : ComponentActivity() {
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = if (isStatusError) Color(0xFFFCA5A5) else Color(0xFF94A3B8),
-                    maxLines = if (isStatusError) 6 else 2,
+                    maxLines = if (isStatusError) 6 else 3,
                     overflow = TextOverflow.Ellipsis
                 )
 
@@ -2690,6 +2849,7 @@ class MainActivity : ComponentActivity() {
                     attachedDevices.forEach { dev ->
                         val proto = NativeUsbCore.detectProtocol(dev)
                         val driver = NativeUsbCore.describeDriver(dev)
+                        val isMassStorage = proto == DetectedProtocol.USB_MASS_STORAGE
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -2705,17 +2865,39 @@ class MainActivity : ComponentActivity() {
                                 Text(
                                     text = "${s.usbDetectedProto(proto.name)} · ${driver.driverLabel}",
                                     fontSize = 11.sp,
-                                    color = Color(0xFF60A5FA),
+                                    color = if (isMassStorage) Color(0xFF34D399) else Color(0xFF60A5FA),
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Spacer(modifier = Modifier.width(8.dp))
                             OutlinedButton(
-                                onClick = { requestPermissionAndConnect(dev) },
+                                onClick = {
+                                    if (isMassStorage) {
+                                        onBrowseUsbFlash()
+                                    } else {
+                                        requestPermissionAndConnect(dev)
+                                    }
+                                },
                                 enabled = !isBusy
                             ) {
-                                Text(s.usbConnect, fontSize = 12.sp)
+                                Text(
+                                    text = if (isMassStorage) "SAF" else s.usbConnect,
+                                    fontSize = 12.sp,
+                                    maxLines = 1
+                                )
                             }
+                        }
+                    }
+                    if (attachedDevices.any { NativeUsbCore.detectProtocol(it) == DetectedProtocol.USB_MASS_STORAGE }) {
+                        OutlinedButton(
+                            onClick = onBrowseUsbFlash,
+                            enabled = !isBusy,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF34D399))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(s.usbBrowseFlashBtn, fontSize = 12.sp, color = Color(0xFF34D399), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -2796,10 +2978,160 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun SafFlashBrowserDialog(
+        s: UiStrings,
+        entries: List<SafTreeFileEntry>,
+        onPickAnotherFolder: () -> Unit,
+        onAutoLoadSamsungSlots: () -> Unit,
+        onAssignEntry: (SafTreeFileEntry, String) -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        val samCount = listOf("BL", "AP", "CP", "CSC", "UMS").count { key ->
+            entries.any { it.detectedSlot == key }
+        }
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = Color(0xFF111827),
+            titleContentColor = Color.White,
+            textContentColor = Color(0xFFCBD5E1),
+            icon = {
+                Icon(
+                    Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    tint = Color(0xFF34D399),
+                    modifier = Modifier.size(30.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = s.safBrowserTitle,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = s.safBrowserDesc,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                    if (samCount > 0) {
+                        Button(
+                            onClick = onAutoLoadSamsungSlots,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = s.safBrowserAutoFillSamBtn(samCount),
+                                fontSize = 12.sp,
+                                maxLines = 2
+                            )
+                        }
+                    }
+                    if (entries.isEmpty()) {
+                        Text(
+                            text = s.safBrowserEmpty,
+                            fontSize = 12.sp,
+                            color = Color(0xFFFCA5A5),
+                            lineHeight = 18.sp
+                        )
+                    } else {
+                        entries.take(40).forEach { entry ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF0B1220), RoundedCornerShape(10.dp))
+                                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = entry.relativePath,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFFF1F5F9),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${entry.detectedSlot ?: "FILE"} · ${formatBytes(entry.size)}",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFF60A5FA)
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        when (entry.detectedSlot) {
+                                            "BL", "AP", "CP", "CSC", "UMS", "PIT" -> {
+                                                val targetSlot = entry.detectedSlot
+                                                OutlinedButton(
+                                                    onClick = { onAssignEntry(entry, targetSlot) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(28.dp)
+                                                ) {
+                                                    Text("-> $targetSlot", fontSize = 10.sp)
+                                                }
+                                            }
+                                            "ZIP", "APK" -> {
+                                                OutlinedButton(
+                                                    onClick = { onAssignEntry(entry, "TWRP") },
+                                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(28.dp)
+                                                ) {
+                                                    Text("TWRP", fontSize = 10.sp)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { onAssignEntry(entry, "SIDELOAD") },
+                                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(28.dp)
+                                                ) {
+                                                    Text("Sideload", fontSize = 10.sp)
+                                                }
+                                            }
+                                            "IMG" -> {
+                                                OutlinedButton(
+                                                    onClick = { onAssignEntry(entry, "FASTBOOT") },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(28.dp)
+                                                ) {
+                                                    Text("Fastboot", fontSize = 10.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                OutlinedButton(onClick = onPickAnotherFolder) {
+                    Text(s.safBrowserPickAnotherBtn, fontSize = 11.sp)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = onDismiss) {
+                    Text(s.closeBtn, fontSize = 11.sp)
+                }
+            }
+        )
+    }
+
+    @Composable
     private fun DownloadModeFourFileTab(
         usbStatusHeader: @Composable () -> Unit,
         s: UiStrings,
         slotFiles: Map<String, PickedFile>,
+        onBrowseUsbFlash: () -> Unit,
         postFlashRebootMode: DownloadModeRebootMode,
         onPostFlashRebootModeChange: (DownloadModeRebootMode) -> Unit,
         verifyMd5: Boolean,
@@ -2897,6 +3229,27 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     Text(text = s.slotsDesc, fontSize = 12.sp, color = Color(0xFF94A3B8))
+
+                    OutlinedButton(
+                        onClick = onBrowseUsbFlash,
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            tint = Color(0xFF34D399),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = s.usbBrowseFlashBtn,
+                            fontSize = 12.sp,
+                            color = Color(0xFF34D399),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
                     FIRMWARE_SLOTS.forEach { slotMeta ->
                         val picked = slotFiles[slotMeta.key]

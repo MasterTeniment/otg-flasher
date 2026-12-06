@@ -1109,7 +1109,10 @@ class AdbProtocol(
               fi
             }
             SLOT=${'$'}(getprop ro.boot.slot_suffix 2>/dev/null)
-            PART=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/recovery\${'$'}SLOT /dev/block/bootdevice/by-name/recovery /dev/block/by-name/recovery\${'$'}SLOT /dev/block/by-name/recovery /dev/block/bootdevice/by-name/RECOVERY /dev/block/by-name/RECOVERY /dev/block/platform/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/by-name/recovery /dev/block/platform/*/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/*/by-name/recovery; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+            PART=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/recovery\${'$'}SLOT /dev/block/bootdevice/by-name/recovery /dev/block/bootdevice/by-name/RECOVERY\${'$'}SLOT /dev/block/bootdevice/by-name/RECOVERY /dev/block/by-name/recovery\${'$'}SLOT /dev/block/by-name/recovery /dev/block/by-name/RECOVERY\${'$'}SLOT /dev/block/by-name/RECOVERY /dev/block/platform/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/by-name/recovery /dev/block/platform/*/by-name/RECOVERY\${'$'}SLOT /dev/block/platform/*/by-name/RECOVERY /dev/block/platform/*/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/*/by-name/recovery /dev/block/platform/*/*/by-name/RECOVERY\${'$'}SLOT /dev/block/platform/*/*/by-name/RECOVERY; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+            if [ -z "${'$'}PART" ]; then
+              PART=${'$'}(run_cmd "for f in /etc/twrp.fstab /etc/recovery.fstab /vendor/etc/recovery.fstab; do if [ -r \"\${'$'}f\" ]; then hit=\$(grep -E '(^|[ \t])/recovery([ \t]|$)' \"\${'$'}f\" 2>/dev/null | tr ' \t' '\n' | grep '^/dev/block/' | head -n 1); if [ -n \"\${'$'}hit\" ] && [ -e \"\${'$'}hit\" ]; then echo \"\${'$'}hit\"; break; fi; fi; done" 2>/dev/null)
+            fi
             if [ -z "${'$'}PART" ]; then
               VBOOT=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/vendor_boot\${'$'}SLOT /dev/block/by-name/vendor_boot\${'$'}SLOT /dev/block/platform/*/*/by-name/vendor_boot\${'$'}SLOT; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
               echo "NO_REC|${'$'}VBOOT"
@@ -1117,9 +1120,9 @@ class AdbProtocol(
             fi
             SIZE=${'$'}(run_cmd "blockdev --getsize64 '${'$'}PART' 2>/dev/null || wc -c < '${'$'}PART' 2>/dev/null || echo 0")
             STAGE=""
-            if [ -d /sdcard ] && (mkdir -p /sdcard/OTG_Flash 2>/dev/null || [ -d /sdcard/OTG_Flash ]); then
+            if [ -d /sdcard ] && (mkdir -p /sdcard/OTG_Flash 2>/dev/null || [ -d /sdcard/OTG_Flash ]) && (touch "/sdcard/OTG_Flash/.wtest" 2>/dev/null && rm -f "/sdcard/OTG_Flash/.wtest" 2>/dev/null); then
               STAGE="/sdcard/OTG_Flash/$stagingFileName"
-            elif [ -d /data/local/tmp ]; then
+            elif [ -d /data/local/tmp ] && (touch "/data/local/tmp/.wtest" 2>/dev/null && rm -f "/data/local/tmp/.wtest" 2>/dev/null); then
               STAGE="/data/local/tmp/$stagingFileName"
             else
               STAGE="/tmp/$stagingFileName"

@@ -16,6 +16,7 @@ enum class DetectedProtocol {
     EDL_9008,
     MTK_BROM,
     MTP_ONLY,
+    USB_MASS_STORAGE,
     UNKNOWN
 }
 
@@ -53,7 +54,19 @@ object UsbDriverRegistry {
         0x1F3A to "Allwinner",
         0x0955 to "NVIDIA",
         0x8087 to "Intel Android",
-        0x1D6B to "Linux USB Gadget"
+        0x1D6B to "Linux USB Gadget",
+        // Common USB Flash Drives & Card Readers
+        0x054C to "Sony",
+        0x0781 to "SanDisk",
+        0x0951 to "Kingston",
+        0x8564 to "Transcend",
+        0x154B to "PNY",
+        0x05DC to "Lexar",
+        0x125F to "ADATA",
+        0x058F to "Alcor / Generic Flash",
+        0x090C to "Silicon Motion Flash",
+        0x13FE to "Phison Flash",
+        0x18A5 to "Verbatim"
     )
 
     fun identify(device: UsbDevice, protocol: DetectedProtocol): UsbDriverProfile {
@@ -94,6 +107,8 @@ object UsbDriverRegistry {
                 "$vendor Fastboot Bootloader Driver"
             protocol == DetectedProtocol.DOWNLOAD_MODE ->
                 "$vendor Download Mode Driver"
+            protocol == DetectedProtocol.USB_MASS_STORAGE ->
+                "$vendor USB Mass Storage (Flash Drive / Card Reader)"
             protocol == DetectedProtocol.MTP_ONLY ->
                 "$vendor MTP / PTP (USB Debugging Disabled)"
             else -> "$vendor USB Device"
@@ -212,6 +227,7 @@ object NativeUsbCore {
         var hasFastboot = false
         var hasCdcData = false
         var hasMtp = false
+        var hasMassStorage = false
 
         for (i in 0 until device.interfaceCount) {
             val iface = device.getInterface(i)
@@ -223,8 +239,11 @@ object NativeUsbCore {
                 val (inEp, outEp) = findBulkEndpoints(iface)
                 if (inEp != null && outEp != null) hasCdcData = true
             }
-            if (iface.interfaceClass == 0x06 || iface.interfaceClass == 0x08) {
+            if (iface.interfaceClass == 0x06) {
                 hasMtp = true
+            }
+            if (iface.interfaceClass == UsbConstants.USB_CLASS_MASS_STORAGE) {
+                hasMassStorage = true
             }
             if (device.vendorId == TARGET_VENDOR_ID &&
                 iface.interfaceClass == 0xFF &&
@@ -248,6 +267,7 @@ object NativeUsbCore {
             isSamsung && hasCdcData && !hasMtp -> DetectedProtocol.DOWNLOAD_MODE
             device.vendorId == 0x05C6 && device.productId == 0x9008 -> DetectedProtocol.EDL_9008
             device.vendorId == 0x0E8D && device.productId in MTK_PRELOADER_PIDS -> DetectedProtocol.MTK_BROM
+            hasMassStorage -> DetectedProtocol.USB_MASS_STORAGE
             hasMtp -> DetectedProtocol.MTP_ONLY
             else -> DetectedProtocol.UNKNOWN
         }
@@ -283,6 +303,11 @@ object NativeUsbCore {
         var finalProfile = UsbDriverRegistry.identify(device, finalProtocol)
         onLog("تشخیص خودکار هسته USB: $finalProtocol [${finalProfile.driverLabel}] — ${describeDevice(device)} (Interfaces=${device.interfaceCount})")
 
+        if (finalProtocol == DetectedProtocol.USB_MASS_STORAGE) {
+            throw IllegalStateException(
+                "فلش مموری USB (${finalProfile.vendorName}) شناسایی شد و کابل OTG سالم است؛ برای جلوگیری از قطع شدن فایل‌ها در اندروید، درایور usb-storage آزاد نگه داشته می‌شود. از دکمه «مرور فلش USB (SAF)» برای خواندن رام/ZIP استفاده کنید."
+            )
+        }
         if (finalProtocol == DetectedProtocol.MTP_ONLY) {
             throw IllegalStateException(
                 "کابل OTG سالم است و گوشی (${finalProfile.vendorName}) شناسایی شد، اما فقط در حالت MTP است. گوشی مقصد را وارد Download Mode / Fastboot کنید یا USB Debugging را روشن نمایید."
@@ -433,7 +458,7 @@ object NativeUsbCore {
             throw IllegalStateException(
                 "تصاحب اینترفیس داده #${dataIface.id} ناموفق بود ($finalProtocol). " +
                     "این دستگاه در cfg#1 (MTP) قفل شده و سرویس MTP/Smart Switch گوشی میزبان اجازه سوییچ به cfg#2 (ADB) را نمی‌دهد. " +
-                    "راه‌حل فوری: در گوشی مقصد حالت USB را از File Transfer به PTP (انتقال عکس) یا MIDI تغییر دهید (یا کد *#0808# → MTP+ADB/PTP+ADB را بزنید) و Auto Blocker / Smart Switch گوشی میزبان را ببندید. " +
+                    "راه‌حل فوری: اگر گوشی مقصد داخل TWRP است وارد منوی Mount شوید و «Disable MTP» را بزنید. در اندروید عادی حالت USB مقصد را از File Transfer به PTP یا MIDI تغییر دهید (یا کد *#0808# → MTP+ADB/PTP+ADB) و Smart Switch گوشی میزبان را ببندید. " +
                     "[perm=$hasPerm · cfg=$cfgCount · probe: $probeSummary · $cfgSummary · $ifSummary]"
             )
         }

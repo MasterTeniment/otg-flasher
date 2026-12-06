@@ -1,9 +1,13 @@
 package com.otgflashtool.app.util
 
+import android.content.ContentResolver
+import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 data class UpdateCheckResult(
     val currentVersion: String,
@@ -67,6 +71,123 @@ object UpdateChecker {
             .substringBefore('-')
             .split('.')
             .map { it.toIntOrNull() ?: 0 }
+    }
+}
+
+data class SafTreeFileEntry(
+    val uri: Uri,
+    val name: String,
+    val relativePath: String,
+    val size: Long,
+    val detectedSlot: String?, // BL, AP, CP, CSC, UMS, PIT, ZIP, IMG, APK, or null
+    val isHomeCsc: Boolean = false
+)
+
+object SafTreeBrowser {
+    private val ALLOWED_EXTENSIONS = listOf(
+        ".tar.md5", ".tar", ".md5", ".lz4", ".pit", ".zip", ".apk", ".img", ".bin"
+    )
+
+    fun listFirmwareFiles(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        maxDepth: Int = 2,
+        maxResults: Int = 180
+    ): List<SafTreeFileEntry> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return emptyList()
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val results = mutableListOf<SafTreeFileEntry>()
+
+        fun walk(parentDocId: String, prefix: String, depth: Int) {
+            if (depth > maxDepth || results.size >= maxResults) return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            runCatching {
+                resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val subDirs = mutableListOf<Pair<String, String>>()
+
+                    while (cursor.moveToNext() && results.size < maxResults) {
+                        val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: continue else continue
+                        if (name.startsWith(".")) continue
+                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            if (depth < maxDepth) {
+                                val nextPrefix = if (prefix.isEmpty()) name else "$prefix/$name"
+                                subDirs.add(docId to nextPrefix)
+                            }
+                        } else {
+                            val lower = name.lowercase(Locale.US)
+                            if (ALLOWED_EXTENSIONS.any { lower.endsWith(it) }) {
+                                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                                results.add(
+                                    SafTreeFileEntry(
+                                        uri = docUri,
+                                        name = name,
+                                        relativePath = relPath,
+                                        size = maxOf(0L, size),
+                                        detectedSlot = detectSlotHint(name),
+                                        isHomeCsc = lower.startsWith("home_csc")
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    for ((subId, subPrefix) in subDirs) {
+                        if (results.size >= maxResults) break
+                        walk(subId, subPrefix, depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(rootDocId, "", 0)
+        return results.sortedWith(compareBy({ slotSortOrder(it.detectedSlot) }, { it.relativePath.lowercase(Locale.US) }))
+    }
+
+    fun detectSlotHint(fileName: String): String? {
+        val upper = fileName.uppercase(Locale.US)
+        return when {
+            upper.endsWith(".PIT") -> "PIT"
+            upper.endsWith(".ZIP") -> "ZIP"
+            upper.endsWith(".APK") -> "APK"
+            upper.endsWith(".IMG") -> "IMG"
+            upper.endsWith(".TAR") || upper.endsWith(".TAR.MD5") || upper.endsWith(".MD5") || upper.endsWith(".LZ4") -> when {
+                upper.startsWith("BL_") || upper.startsWith("BL-") -> "BL"
+                upper.startsWith("AP_") || upper.startsWith("AP-") -> "AP"
+                upper.startsWith("CP_") || upper.startsWith("CP-") || upper.startsWith("MODEM_") -> "CP"
+                upper.startsWith("HOME_CSC_") || upper.startsWith("CSC_") || upper.startsWith("CSC-") -> "CSC"
+                upper.startsWith("USERDATA_") || upper.startsWith("UMS_") -> "UMS"
+                else -> "AP"
+            }
+            else -> null
+        }
+    }
+
+    private fun slotSortOrder(slot: String?): Int = when (slot) {
+        "BL" -> 0
+        "AP" -> 1
+        "CP" -> 2
+        "CSC" -> 3
+        "UMS" -> 4
+        "PIT" -> 5
+        "ZIP" -> 6
+        "APK" -> 7
+        "IMG" -> 8
+        else -> 9
     }
 }
 

@@ -48,6 +48,15 @@ data class UiStrings(
     val usbConnecting: String,
     val usbDisconnectedMsg: String,
     val usbPermDenied: String,
+    val usbMassStorageStatus: (String) -> String,
+    val usbBrowseFlashBtn: String,
+    val safBrowserTitle: String,
+    val safBrowserDesc: String,
+    val safBrowserEmpty: String,
+    val safBrowserAutoFillSamBtn: (Int) -> String,
+    val safBrowserAutoFillDone: (Int) -> String,
+    val safBrowserLoadSlotDone: (String, String) -> String,
+    val safBrowserPickAnotherBtn: String,
     val processing: String,
     val cancelBtn: String,
     val cancellingLabel: String,
@@ -302,6 +311,15 @@ object AppStrings {
         usbConnecting = "در حال اتصال و تشخیص خودکار پروتکل...",
         usbDisconnectedMsg = "اتصال قطع شد",
         usbPermDenied = "مجوز دسترسی به پورت USB رد شد",
+        usbMassStorageStatus = { d -> "فلش مموری USB ($d) شناسایی شد — کابل OTG سالم است ✅. درایور usb-storage برای دسترسی SAF فعال است؛ از دکمه «مرور فلش USB» فایل رام یا ZIP را انتخاب کنید." },
+        usbBrowseFlashBtn = "مرور فلش USB / پوشه (SAF)",
+        safBrowserTitle = "مرورگر فایل‌های فلش USB و پوشه رام (SAF)",
+        safBrowserDesc = "فایل‌های رام، بوت، ریکاوری و ZIP داخل فلش مموری USB یا پوشه انتخاب‌شده را مستقیماً برای فلش بارگذاری کنید:",
+        safBrowserEmpty = "هیچ فایل قابل فلشی (.tar، .tar.md5، .zip، .apk، .img، .pit) در این مسیر پیدا نشد.",
+        safBrowserAutoFillSamBtn = { n -> "بارگذاری خودکار $n فایل رام سامسونگ (BL/AP/CP/CSC)" },
+        safBrowserAutoFillDone = { n -> "$n اسلات رام سامسونگ به‌صورت خودکار بارگذاری شد ✅" },
+        safBrowserLoadSlotDone = { name, slot -> "فایل $name در بخش $slot بارگذاری شد ✅" },
+        safBrowserPickAnotherBtn = "انتخاب پوشه / فلش دیگر",
         processing = "در حال پردازش...",
         cancelBtn = "لغو",
         cancellingLabel = "در حال لغو ایمن عملیات...",
@@ -538,6 +556,8 @@ object AppStrings {
             "• فلش هم‌زمان چند دستگاه (USB Hub) و حالت بی‌سیم Wi-Fi TCP 13579 (برای Galaxy Watch در حالت Wireless Download Mode).\n\n" +
             "【 ۶. عیب‌یابی خطاهای رایج و پرسش‌های متداول (FAQ) 】\n" +
             "• گوشی شناسایی نمی‌شود؟ جهت کابل OTG را چک کنید (سر OTG فقط به گوشی مبدا)، پورت شارژ را تمیز کنید و در گوشی‌های شیائومی/اوپو/ویوو/ریلمی گزینه «OTG Connection» را در تنظیمات گوشی مبدا روشن نمایید.\n" +
+            "• خطای قفل پورت 0x04E8:0x6860 روی سامسونگ؟ اگر گوشی مقصد داخل TWRP است وارد منوی Mount → «Disable MTP» شوید؛ اگر داخل اندروید عادی است حالت USB مقصد را از File Transfer به PTP یا MIDI تغییر دهید.\n" +
+            "• استفاده از فلش مموری USB و هاب OTG؟ هنگام اتصال فلش مموری USB (با هاب USB یا مستقیم)، کافی است از دکمه «مرور فلش USB / پوشه (SAF)» پوشه فلش را انتخاب کنید تا رام ۵ فایله یا فایل ZIP/IMG مستقیم بارگذاری شود.\n" +
             "• خطای SW REV. CHECK FAIL (Fused/Binary) روی صفحه گوشی مقصد؟ یعنی باینری (کاراکتر پنجم از آخر ورژن رام، مثلاً U9 یا S8) فایل انتخابی قدیمی‌تر از باینری فعلی گوشی است؛ سامسونگ اجازه دانگرید باینری را نمی‌دهد و باید رام با باینری مساوی یا بالاتر دانلود کنید.\n" +
             "• خطای KG State / RMM / Prenormal؟ به دلیل قفل امنیتی KnoxGuard/OEM امکان فلش فایل غیررسمی وجود ندارد و فقط باید رام رسمی امضاشده همان مدل فلش شود.\n" +
             "• توقف روی SetupConnection یا قطع ناگهانی؟ یک‌بار با «ولوم پایین + پاور (۷ تا ۱۰ ثانیه)» گوشی مقصد را ریستارت اجباری کنید، دوباره به Downloading... بروید و گزینه Enhanced Speed 1MB را خاموش کرده و مجدد تست کنید.",
@@ -618,6 +638,15 @@ object AppStrings {
         usbConnecting = "Connecting & auto-detecting protocol...",
         usbDisconnectedMsg = "Disconnected",
         usbPermDenied = "USB permission was denied",
+        usbMassStorageStatus = { d -> "USB Flash Drive ($d) detected — OTG cable is healthy ✅. Keeping usb-storage active for Android SAF; tap 'Browse USB Flash / Folder (SAF)' to load firmware or ZIP files." },
+        usbBrowseFlashBtn = "Browse USB Flash / Folder (SAF)",
+        safBrowserTitle = "USB Flash Drive & Folder Firmware Browser (SAF)",
+        safBrowserDesc = "Load Samsung 5-file archives, TWRP ZIPs, APKs, or Fastboot/Recovery .img files directly from your attached USB flash drive or folder:",
+        safBrowserEmpty = "No flashable files (.tar, .tar.md5, .zip, .apk, .img, .pit) found in this folder.",
+        safBrowserAutoFillSamBtn = { n -> "Auto-Load $n Samsung Slots (BL/AP/CP/CSC)" },
+        safBrowserAutoFillDone = { n -> "$n Samsung firmware slots loaded automatically ✅" },
+        safBrowserLoadSlotDone = { name, slot -> "Loaded $name into $slot ✅" },
+        safBrowserPickAnotherBtn = "Choose Another Drive / Folder",
         processing = "Processing...",
         cancelBtn = "Cancel",
         cancellingLabel = "Cancelling operation safely...",
@@ -853,6 +882,8 @@ object AppStrings {
             "• Concurrent Multi-Target USB Hub flashing and Wireless Download Mode (Wi-Fi TCP 13579 for Galaxy Watch).\n\n" +
             "[ 6. Troubleshooting & FAQ ]\n" +
             "• Device not detected? Check OTG adapter direction (OTG end in Host only), clean ports, and enable 'OTG Connection' in Host Settings (Xiaomi/Oppo/Vivo/Realme).\n" +
+            "• Samsung 0x04E8:0x6860 ADB port locked (cfg=2)? If target is in TWRP, tap Mount → 'Disable MTP'; if in normal Android, switch USB mode from File Transfer to PTP or MIDI.\n" +
+            "• Using a USB Flash Drive or USB Hub? Use 'Browse USB Flash / Folder (SAF)' to pick your USB drive directly and auto-load BL/AP/CP/CSC or ZIP/IMG files.\n" +
             "• Target screen says 'SW REV. CHECK FAIL'? Your firmware binary revision (5th char from end) is older than what is installed; Samsung blocks bootloader downgrades—flash equal or newer binary.\n" +
             "• KG State / RMM / Prenormal? Only official stock signed firmware matching the model can be flashed.\n" +
             "• Stuck on SetupConnection or mid-transfer? Force reboot the target phone (Volume Down + Power for 7–10s), re-enter 'Downloading...', disable Enhanced Speed 1MB if needed, and retry.",
