@@ -425,15 +425,16 @@ object NativeUsbCore {
 
         if (!claimedPrimary) {
             val ifSummary = summarizeInterfaces(device)
+            val cfgSummary = summarizeConfigurations(device)
             val probeSummary = probeInterfaceClaims(activeConn, device)
             val hasPerm = runCatching { usbManager.hasPermission(device) }.getOrDefault(false)
             val cfgCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) device.configurationCount else 1
             activeConn.close()
             throw IllegalStateException(
                 "تصاحب اینترفیس داده #${dataIface.id} ناموفق بود ($finalProtocol). " +
-                    "برنامه یا سرویس دیگری روی گوشی میزبان (مثل MTP / Smart Switch / Bugjaeger یا محدودیت USB هاب گوشی میزبان) دسترسی این پورت را گرفته است. " +
-                    "حالت USB گوشی مقصد را از File Transfer به PTP یا MIDI (با USB Debugging روشن) تغییر دهید یا از کابل/پورت OTG مستقیم بدون برنامه‌های USB رقیب استفاده کنید. " +
-                    "[perm=$hasPerm · cfg=$cfgCount · probe: $probeSummary · $ifSummary]"
+                    "این دستگاه در cfg#1 (MTP) قفل شده و سرویس MTP/Smart Switch گوشی میزبان اجازه سوییچ به cfg#2 (ADB) را نمی‌دهد. " +
+                    "راه‌حل فوری: در گوشی مقصد حالت USB را از File Transfer به PTP (انتقال عکس) یا MIDI تغییر دهید (یا کد *#0808# → MTP+ADB/PTP+ADB را بزنید) و Auto Blocker / Smart Switch گوشی میزبان را ببندید. " +
+                    "[perm=$hasPerm · cfg=$cfgCount · probe: $probeSummary · $cfgSummary · $ifSummary]"
             )
         }
 
@@ -518,6 +519,18 @@ object NativeUsbCore {
         return device.getConfiguration(0)
     }
 
+    private fun detachDefaultConfigInterfaces(conn: UsbDeviceConnection, device: UsbDevice) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP || device.configurationCount <= 0) return
+        val cfg0 = device.getConfiguration(0)
+        for (k in 0 until cfg0.interfaceCount) {
+            val iface = cfg0.getInterface(k)
+            val claimed = runCatching { conn.claimInterface(iface, true) }.getOrDefault(false)
+            if (claimed) {
+                runCatching { conn.releaseInterface(iface) }
+            }
+        }
+    }
+
     private fun claimInterfaceWithRetry(
         usbManager: UsbManager,
         device: UsbDevice,
@@ -531,32 +544,64 @@ object NativeUsbCore {
             return currentConn to true
         }
 
-        onLog("تلاش مجدد برای تصاحب اینترفیس #${iface.id} (انتظار رهاسازی سرویس‌های سیستمی USB)...")
-        runCatching { Thread.sleep(200) }
-        if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
-            return currentConn to true
+        val targetCfg = if (allowSetConfig) findMatchingConfiguration(device, iface) else null
+        val defaultCfgId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && device.configurationCount > 0) {
+            device.getConfiguration(0).id
+        } else {
+            -1
         }
 
-        if (allowSetConfig && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && device.configurationCount > 0) {
-            val targetCfg = findMatchingConfiguration(device, iface)
-            if (targetCfg != null) {
-                val setCfg = runCatching { currentConn.setConfiguration(targetCfg) }.getOrDefault(false)
-                onLog("تنظیم مجدد پیکربندی USB (cfg#${targetCfg.id}/${device.configurationCount} · setConfiguration=$setCfg)...")
-                runCatching { Thread.sleep(320) }
+        if (targetCfg != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            if (targetCfg.id != defaultCfgId) {
+                onLog("اینترفیس #${iface.id} در پیکربندی cfg#${targetCfg.id} قرار دارد (فعال فعلی cfg#$defaultCfgId)؛ تلاش فوری برای سوییچ به cfg#${targetCfg.id}...")
+                detachDefaultConfigInterfaces(currentConn, device)
+            }
+            val setCfgImmediate = runCatching { currentConn.setConfiguration(targetCfg) }.getOrDefault(false)
+            onLog("تنظیم پیکربندی USB (cfg#${targetCfg.id}/${device.configurationCount} · setConfiguration=$setCfgImmediate)...")
+            if (setCfgImmediate) {
+                runCatching { Thread.sleep(280) }
                 if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
                     return currentConn to true
                 }
             }
         }
 
+        onLog("تلاش مجدد برای تصاحب اینترفیس #${iface.id} (انتظار رهاسازی سرویس‌های سیستمی USB)...")
+        runCatching { Thread.sleep(240) }
+        if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
+            return currentConn to true
+        }
+
         runCatching { currentConn.close() }
         runCatching { Thread.sleep(350) }
         val reopened = usbManager.openDevice(device) ?: return currentConn to false
         currentConn = reopened
+        if (targetCfg != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            detachDefaultConfigInterfaces(currentConn, device)
+            val setCfgRetry = runCatching { currentConn.setConfiguration(targetCfg) }.getOrDefault(false)
+            if (setCfgRetry) {
+                runCatching { Thread.sleep(260) }
+            }
+        }
         val okForce = runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)
         if (okForce) return currentConn to true
         val okSoft = runCatching { currentConn.claimInterface(iface, false) }.getOrDefault(false)
         return currentConn to okSoft
+    }
+
+    private fun summarizeConfigurations(device: UsbDevice): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return ""
+        val cfgs = mutableListOf<String>()
+        for (c in 0 until device.configurationCount) {
+            val cfg = device.getConfiguration(c)
+            val ifs = mutableListOf<String>()
+            for (k in 0 until cfg.interfaceCount) {
+                val f = cfg.getInterface(k)
+                ifs.add("#${f.id}:%02X/%02X/%02X".format(f.interfaceClass, f.interfaceSubclass, f.interfaceProtocol))
+            }
+            cfgs.add("cfg#${cfg.id}[${ifs.joinToString(",")}]")
+        }
+        return cfgs.joinToString(" ")
     }
 
     private fun probeInterfaceClaims(conn: UsbDeviceConnection, device: UsbDevice): String {

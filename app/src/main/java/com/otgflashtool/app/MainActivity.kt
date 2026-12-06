@@ -165,7 +165,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.4"
+private const val APP_VERSION_LABEL = "v3.2.5"
 
 data class PickedFile(
     val uri: Uri,
@@ -1253,9 +1253,6 @@ class MainActivity : ComponentActivity() {
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (selectedTab <= 1) {
-                    UsbConnectionCard(s = s, enhancedSpeed = enhancedSpeed)
-                }
 
                 if (progressFraction > 0f || isBusy) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1572,6 +1569,7 @@ class MainActivity : ComponentActivity() {
 
                 when (selectedTab) {
                     0 -> DownloadModeFourFileTab(
+                        usbStatusHeader = { UsbConnectionCard(s = s, enhancedSpeed = enhancedSpeed) },
                         s = s,
                         slotFiles = slotFiles,
                         postFlashRebootMode = postFlashRebootMode,
@@ -1746,6 +1744,7 @@ class MainActivity : ComponentActivity() {
                     )
 
                     1 -> AdbFastbootTab(
+                        usbStatusHeader = { UsbConnectionCard(s = s, enhancedSpeed = enhancedSpeed) },
                         s = s,
                         adbMode = adbModeState,
                         adbCommand = adbCommand,
@@ -2798,6 +2797,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun DownloadModeFourFileTab(
+        usbStatusHeader: @Composable () -> Unit,
         s: UiStrings,
         slotFiles: Map<String, PickedFile>,
         postFlashRebootMode: DownloadModeRebootMode,
@@ -2851,6 +2851,7 @@ class MainActivity : ComponentActivity() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            usbStatusHeader()
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
                 shape = RoundedCornerShape(16.dp),
@@ -3452,6 +3453,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun AdbFastbootTab(
+        usbStatusHeader: @Composable () -> Unit,
         s: UiStrings,
         adbMode: String,
         adbCommand: String,
@@ -3515,6 +3517,7 @@ class MainActivity : ComponentActivity() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            usbStatusHeader()
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
                 shape = RoundedCornerShape(16.dp),
@@ -5011,7 +5014,10 @@ class MainActivity : ComponentActivity() {
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     OutlinedTextField(
                         value = userNote,
                         onValueChange = onUserNoteChange,
