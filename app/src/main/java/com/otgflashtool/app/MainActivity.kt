@@ -165,7 +165,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.3"
+private const val APP_VERSION_LABEL = "v3.2.4"
 
 data class PickedFile(
     val uri: Uri,
@@ -609,7 +609,8 @@ class MainActivity : ComponentActivity() {
                     pitEntries = emptyList()
                 }
 
-                val binding = NativeUsbCore.bindDevice(usbManager, device) { addLog(it) }
+                val targetDevice = usbManager.deviceList.values.firstOrNull { it.deviceId == device.deviceId } ?: device
+                val binding = NativeUsbCore.bindDevice(usbManager, targetDevice) { addLog(it) }
                 pendingBinding = binding
 
                 when (binding.protocol) {
@@ -2656,7 +2657,7 @@ class MainActivity : ComponentActivity() {
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = if (isStatusError) Color(0xFFFCA5A5) else Color(0xFF94A3B8),
-                    maxLines = if (isStatusError) 4 else 2,
+                    maxLines = if (isStatusError) 6 else 2,
                     overflow = TextOverflow.Ellipsis
                 )
 

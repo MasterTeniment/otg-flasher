@@ -226,6 +226,14 @@ object NativeUsbCore {
             if (iface.interfaceClass == 0x06 || iface.interfaceClass == 0x08) {
                 hasMtp = true
             }
+            if (device.vendorId == TARGET_VENDOR_ID &&
+                iface.interfaceClass == 0xFF &&
+                iface.interfaceSubclass == 0xFF &&
+                iface.interfaceProtocol == 0x00 &&
+                iface.endpointCount >= 3
+            ) {
+                hasMtp = true
+            }
         }
 
         val isSamsung = device.vendorId == TARGET_VENDOR_ID
@@ -262,29 +270,30 @@ object NativeUsbCore {
 
     /**
      * Opens the external USB device via official Android UsbManager (No Root required),
-     * sets configuration cleanly for legacy hosts and targets, force-claims interfaces,
-     * clears endpoint halts across Download Mode, ADB, Fastboot, and Samsung AT Modem, and drains stale RX bytes.
+     * sets matching configuration cleanly for legacy hosts and targets, force-claims interfaces,
+     * falls back to Samsung AT Modem if ADB interface is host-locked on composite Samsung devices,
+     * clears endpoint halts, and drains stale RX bytes.
      */
     fun bindDevice(
         usbManager: UsbManager,
         device: UsbDevice,
         onLog: (String) -> Unit
     ): UsbBinding {
-        val protocol = detectProtocol(device)
-        val profile = UsbDriverRegistry.identify(device, protocol)
-        onLog("تشخیص خودکار هسته USB: $protocol [${profile.driverLabel}] — ${describeDevice(device)} (Interfaces=${device.interfaceCount})")
+        var finalProtocol = detectProtocol(device)
+        var finalProfile = UsbDriverRegistry.identify(device, finalProtocol)
+        onLog("تشخیص خودکار هسته USB: $finalProtocol [${finalProfile.driverLabel}] — ${describeDevice(device)} (Interfaces=${device.interfaceCount})")
 
-        if (protocol == DetectedProtocol.MTP_ONLY) {
+        if (finalProtocol == DetectedProtocol.MTP_ONLY) {
             throw IllegalStateException(
-                "کابل OTG سالم است و گوشی (${profile.vendorName}) شناسایی شد، اما فقط در حالت MTP است. گوشی مقصد را وارد Download Mode / Fastboot کنید یا USB Debugging را روشن نمایید."
+                "کابل OTG سالم است و گوشی (${finalProfile.vendorName}) شناسایی شد، اما فقط در حالت MTP است. گوشی مقصد را وارد Download Mode / Fastboot کنید یا USB Debugging را روشن نمایید."
             )
         }
-        if (protocol == DetectedProtocol.EDL_9008) {
+        if (finalProtocol == DetectedProtocol.EDL_9008) {
             throw IllegalStateException(
                 "دستگاه در حالت Qualcomm EDL 9008 شناسایی شد. برای فلش OTG از Download Mode (سامسونگ)، Fastboot یا ADB/TWRP استفاده کنید."
             )
         }
-        if (protocol == DetectedProtocol.MTK_BROM) {
+        if (finalProtocol == DetectedProtocol.MTK_BROM) {
             throw IllegalStateException(
                 "دستگاه در حالت MediaTek BROM/Preloader شناسایی شد. برای فلش از این اپلیکیشن وارد Fastboot یا Recovery/ADB شوید."
             )
@@ -317,7 +326,7 @@ object NativeUsbCore {
                 }
             }
 
-            val matchesTarget = when (protocol) {
+            val matchesTarget = when (finalProtocol) {
                 DetectedProtocol.FASTBOOT ->
                     iface.interfaceClass == ADB_CLASS &&
                         iface.interfaceSubclass == ADB_SUBCLASS &&
@@ -372,25 +381,64 @@ object NativeUsbCore {
             device = device,
             initialConn = conn,
             iface = dataIface,
-            allowSetConfig = protocol != DetectedProtocol.DOWNLOAD_MODE,
+            allowSetConfig = finalProtocol != DetectedProtocol.DOWNLOAD_MODE,
             onLog = onLog
         )
-        val activeConn = connAndClaimed.first
-        val claimedPrimary = connAndClaimed.second
+        var activeConn = connAndClaimed.first
+        var claimedPrimary = connAndClaimed.second
+
+        if (!claimedPrimary &&
+            finalProtocol == DetectedProtocol.ADB &&
+            device.vendorId == TARGET_VENDOR_ID &&
+            compCdcData != null &&
+            compCdcEpIn != null &&
+            compCdcEpOut != null &&
+            compCdcData.id != dataIface.id
+        ) {
+            onLog("اینترفیس ADB #${dataIface.id} آزاد نشد؛ بررسی امکان اتصال جایگزین به مودم Samsung AT (#${compCdcData.id})...")
+            val cdcTry = claimInterfaceWithRetry(
+                usbManager = usbManager,
+                device = device,
+                initialConn = activeConn,
+                iface = compCdcData,
+                allowSetConfig = false,
+                onLog = onLog
+            )
+            activeConn = cdcTry.first
+            if (cdcTry.second) {
+                claimedPrimary = true
+                finalProtocol = DetectedProtocol.SAMSUNG_AT_MODEM
+                finalProfile = UsbDriverRegistry.identify(device, finalProtocol)
+                dataIface = compCdcData
+                ctrlIface = compCdcCtrl
+                epIn = compCdcEpIn
+                epOut = compCdcEpOut
+                compCdcCtrl = null
+                compCdcData = null
+                compCdcEpIn = null
+                compCdcEpOut = null
+                onLog(
+                    "هشدار: اینترفیس ADB #3 روی پورت 0x04E8:0x6860 توسط میزبان/سیستم مسدود است؛ اتصال خودکار به مودم Samsung AT (#${dataIface.id}) برقرار شد. برای استفاده از ADB، حالت USB گوشی مقصد را از File Transfer به PTP یا MIDI تغییر دهید و برنامه‌های OTG رقیب / Smart Switch را ببندید."
+                )
+            }
+        }
 
         if (!claimedPrimary) {
             val ifSummary = summarizeInterfaces(device)
+            val probeSummary = probeInterfaceClaims(activeConn, device)
+            val hasPerm = runCatching { usbManager.hasPermission(device) }.getOrDefault(false)
+            val cfgCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) device.configurationCount else 1
             activeConn.close()
             throw IllegalStateException(
-                "تصاحب اینترفیس داده #${dataIface.id} ناموفق بود ($protocol). " +
-                    "برنامه یا سرویس دیگری روی گوشی میزبان (مثل MTP / File Manager یا یک ابزار USB دیگر) دسترسی این پورت را گرفته است. " +
-                    "تمام برنامه‌های USB/OTG دیگر را ببندید، حالت USB گوشی مقصد را از File Transfer به PTP یا Charging Only (با USB Debugging روشن) تغییر دهید و دوباره اسکن بزنید. " +
-                    "[$ifSummary]"
+                "تصاحب اینترفیس داده #${dataIface.id} ناموفق بود ($finalProtocol). " +
+                    "برنامه یا سرویس دیگری روی گوشی میزبان (مثل MTP / Smart Switch / Bugjaeger یا محدودیت USB هاب گوشی میزبان) دسترسی این پورت را گرفته است. " +
+                    "حالت USB گوشی مقصد را از File Transfer به PTP یا MIDI (با USB Debugging روشن) تغییر دهید یا از کابل/پورت OTG مستقیم بدون برنامه‌های USB رقیب استفاده کنید. " +
+                    "[perm=$hasPerm · cfg=$cfgCount · probe: $probeSummary · $ifSummary]"
             )
         }
 
         // For composite Samsung ADB + CDC-ACM Modem devices, also claim the companion CDC-ACM interface cleanly
-        val attachCompanionCdc = protocol == DetectedProtocol.ADB &&
+        val attachCompanionCdc = finalProtocol == DetectedProtocol.ADB &&
             device.vendorId == TARGET_VENDOR_ID &&
             compCdcData != null &&
             compCdcData.id != dataIface.id
@@ -412,8 +460,8 @@ object NativeUsbCore {
         val binding = UsbBinding(
             device = device,
             connection = activeConn,
-            protocol = protocol,
-            driverProfile = profile,
+            protocol = finalProtocol,
+            driverProfile = finalProfile,
             dataInterface = dataIface,
             controlInterface = ctrlIface,
             epIn = epIn,
@@ -424,17 +472,17 @@ object NativeUsbCore {
             companionCdcEpOut = compCdcEpOut
         )
 
-        if (protocol == DetectedProtocol.DOWNLOAD_MODE) {
+        if (finalProtocol == DetectedProtocol.DOWNLOAD_MODE) {
             // Exact Heimdall BridgeManager::SetupDeviceInterface() for Download Mode without premature DTR/RTS
             binding.resetDataInterface(onLog)
             try {
                 Thread.sleep(80)
             } catch (_: InterruptedException) {
             }
-        } else if (protocol == DetectedProtocol.SAMSUNG_AT_MODEM) {
+        } else if (finalProtocol == DetectedProtocol.SAMSUNG_AT_MODEM) {
             binding.clearEndpointHalts()
             binding.drainStaleRx(maxPackets = 6)
-        } else if (protocol == DetectedProtocol.ADB || protocol == DetectedProtocol.FASTBOOT) {
+        } else if (finalProtocol == DetectedProtocol.ADB || finalProtocol == DetectedProtocol.FASTBOOT) {
             // Ensure clean DATA0/DATA1 endpoints and flush any leftover packets from previous recovery/sideload sessions
             binding.clearEndpointHalts()
             binding.drainStaleRx(maxPackets = 8)
@@ -445,11 +493,29 @@ object NativeUsbCore {
         }
 
         onLog(
-            "اتصال سخت‌افزاری برقرار شد: ${profile.driverLabel} · Interface #${dataIface.id} · OUT=0x%02X · IN=0x%02X (%dB)"
+            "اتصال سخت‌افزاری برقرار شد: ${finalProfile.driverLabel} · Interface #${dataIface.id} · OUT=0x%02X · IN=0x%02X (%dB)"
                 .format(epOut.address, epIn.address, epIn.maxPacketSize)
         )
 
         return binding
+    }
+
+    private fun findMatchingConfiguration(device: UsbDevice, iface: UsbInterface): android.hardware.usb.UsbConfiguration? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP || device.configurationCount <= 0) return null
+        for (c in 0 until device.configurationCount) {
+            val cfg = device.getConfiguration(c)
+            for (k in 0 until cfg.interfaceCount) {
+                val cand = cfg.getInterface(k)
+                if (cand.id == iface.id &&
+                    cand.interfaceClass == iface.interfaceClass &&
+                    cand.interfaceSubclass == iface.interfaceSubclass &&
+                    cand.interfaceProtocol == iface.interfaceProtocol
+                ) {
+                    return cfg
+                }
+            }
+        }
+        return device.getConfiguration(0)
     }
 
     private fun claimInterfaceWithRetry(
@@ -466,28 +532,46 @@ object NativeUsbCore {
         }
 
         onLog("تلاش مجدد برای تصاحب اینترفیس #${iface.id} (انتظار رهاسازی سرویس‌های سیستمی USB)...")
-        runCatching { Thread.sleep(180) }
+        runCatching { Thread.sleep(200) }
         if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
             return currentConn to true
         }
 
         if (allowSetConfig && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && device.configurationCount > 0) {
-            val setCfg = runCatching { currentConn.setConfiguration(device.getConfiguration(0)) }.getOrDefault(false)
-            onLog("تنظیم مجدد پیکربندی USB (setConfiguration=$setCfg)...")
-            runCatching { Thread.sleep(140) }
-            if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
-                return currentConn to true
+            val targetCfg = findMatchingConfiguration(device, iface)
+            if (targetCfg != null) {
+                val setCfg = runCatching { currentConn.setConfiguration(targetCfg) }.getOrDefault(false)
+                onLog("تنظیم مجدد پیکربندی USB (cfg#${targetCfg.id}/${device.configurationCount} · setConfiguration=$setCfg)...")
+                runCatching { Thread.sleep(320) }
+                if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
+                    return currentConn to true
+                }
             }
         }
 
         runCatching { currentConn.close() }
-        runCatching { Thread.sleep(240) }
+        runCatching { Thread.sleep(350) }
         val reopened = usbManager.openDevice(device) ?: return currentConn to false
         currentConn = reopened
         val okForce = runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)
         if (okForce) return currentConn to true
         val okSoft = runCatching { currentConn.claimInterface(iface, false) }.getOrDefault(false)
         return currentConn to okSoft
+    }
+
+    private fun probeInterfaceClaims(conn: UsbDeviceConnection, device: UsbDevice): String {
+        val seen = linkedSetOf<Int>()
+        val results = mutableListOf<String>()
+        for (i in 0 until device.interfaceCount) {
+            val f = device.getInterface(i)
+            if (!seen.add(f.id)) continue
+            val ok = runCatching { conn.claimInterface(f, true) }.getOrDefault(false)
+            if (ok) {
+                runCatching { conn.releaseInterface(f) }
+            }
+            results.add("#${f.id}=$ok")
+        }
+        return results.joinToString(",")
     }
 
     private fun summarizeInterfaces(device: UsbDevice): String {
