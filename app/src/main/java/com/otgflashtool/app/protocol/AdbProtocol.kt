@@ -936,4 +936,339 @@ class AdbProtocol(
             runCatching { pfd?.close() }
         }
     }
+
+    /**
+     * Pulls a remote file on the target device via standard ADB Sync `RECV` protocol
+     * directly into [destUri] on the host phone without touching host internal temp files.
+     */
+    fun pullToUri(
+        resolver: ContentResolver,
+        remotePath: String,
+        destUri: Uri,
+        expectedSize: Long = 0L,
+        onLog: (String) -> Unit,
+        onProgress: (received: Long, total: Long) -> Unit,
+        isCancelled: () -> Boolean = { false }
+    ): Long = synchronized(usbIoLock) {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در حالت ADB Sideload امکان دریافت فایل (ADB Pull) وجود ندارد.")
+        }
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+        val localId = localIdCounter++
+        onLog("باز کردن کانال ADB Sync (RECV) برای دریافت $remotePath...")
+        sendPacket(A_OPEN, localId, 0, "sync:\u0000".toByteArray(Charsets.US_ASCII))
+
+        var remoteId = 0
+        while (true) {
+            if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+            val pkt = readPacket(15000, isCancelled)
+            if (pkt.arg1 != localId) continue
+            if (pkt.cmd == A_OKAY) {
+                remoteId = pkt.arg0
+                break
+            }
+            if (pkt.cmd == A_CLSE) {
+                runCatching { sendPacket(A_CLSE, localId, pkt.arg0) }
+                throw IllegalStateException("سرویس sync توسط ریکاوری/گوشی رد شد.")
+            }
+        }
+
+        val syncIn = ArrayDeque<Byte>()
+        val wrteLimit = maxOf(4096, min(remoteMaxData, SYNC_MAX_DATA))
+
+        fun sendSyncPayload(data: ByteArray) {
+            var pos = 0
+            while (pos < data.size) {
+                if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+                val len = min(wrteLimit, data.size - pos)
+                val part = if (pos == 0 && len == data.size) data else data.copyOfRange(pos, pos + len)
+                sendPacket(A_WRTE, localId, remoteId, part)
+                while (true) {
+                    val ack = readPacket(30000, isCancelled)
+                    if (ack.arg1 != localId) continue
+                    if (ack.cmd == A_OKAY) break
+                    if (ack.cmd == A_WRTE) {
+                        for (b in ack.payload) syncIn.addLast(b)
+                        sendPacket(A_OKAY, localId, remoteId)
+                    } else if (ack.cmd == A_CLSE) {
+                        throw IllegalStateException("کانال ADB Sync حین دریافت بسته شد.")
+                    }
+                }
+                pos += len
+            }
+        }
+
+        fun readSyncExact(count: Int, timeoutMs: Int = 30000): ByteArray {
+            val out = ByteArray(count)
+            var got = 0
+            while (got < count && syncIn.isNotEmpty()) {
+                out[got++] = syncIn.removeFirst()
+            }
+            while (got < count) {
+                val pkt = readPacket(timeoutMs, isCancelled)
+                if (pkt.arg1 != localId) continue
+                when (pkt.cmd) {
+                    A_WRTE -> {
+                        for (b in pkt.payload) syncIn.addLast(b)
+                        sendPacket(A_OKAY, localId, remoteId)
+                        while (got < count && syncIn.isNotEmpty()) {
+                            out[got++] = syncIn.removeFirst()
+                        }
+                    }
+                    A_CLSE -> throw IllegalStateException("پایان غیرمنتظره کانال ADB Sync حین دریافت فایل.")
+                }
+            }
+            return out
+        }
+
+        var receivedTotal = 0L
+        try {
+            val pathBytes = remotePath.toByteArray(Charsets.UTF_8)
+            val recvReq = ByteBuffer.allocate(8 + pathBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RECV".toByteArray(Charsets.US_ASCII))
+                putInt(pathBytes.size)
+                put(pathBytes)
+            }.array()
+            sendSyncPayload(recvReq)
+
+            resolver.openOutputStream(destUri)?.buffered(256 * 1024)?.use { output ->
+                while (true) {
+                    if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+                    val chunkHdr = readSyncExact(8, timeoutMs = 45000)
+                    val tag = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                    val arg = ByteBuffer.wrap(chunkHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt()
+                    when (tag) {
+                        "DATA" -> {
+                            val chunkSize = arg.coerceIn(0, SYNC_MAX_DATA * 4)
+                            if (chunkSize > 0) {
+                                val data = readSyncExact(chunkSize, timeoutMs = 45000)
+                                output.write(data)
+                                receivedTotal += chunkSize
+                                val denom = maxOf(expectedSize, receivedTotal)
+                                onProgress(receivedTotal, denom)
+                            }
+                        }
+                        "DONE" -> {
+                            output.flush()
+                            break
+                        }
+                        "FAIL" -> {
+                            val msg = if (arg > 0) String(readSyncExact(arg), Charsets.UTF_8) else "RECV FAIL"
+                            throw IllegalStateException("خطای دریافت فایل از $remotePath: $msg")
+                        }
+                        else -> throw IllegalStateException("پاسخ نامعتبر ADB Sync RECV: $tag")
+                    }
+                }
+            } ?: throw IllegalStateException("امکان باز کردن فایل مقصد روی حافظه گوشی میزبان وجود ندارد.")
+
+            runCatching {
+                sendSyncPayload(
+                    byteArrayOf(
+                        'Q'.code.toByte(), 'U'.code.toByte(), 'I'.code.toByte(), 'T'.code.toByte(),
+                        0, 0, 0, 0
+                    )
+                )
+            }
+            onProgress(receivedTotal, maxOf(expectedSize, receivedTotal))
+            onLog("دریافت فایل با موفقیت کامل شد ($receivedTotal بایت) ✅")
+            return receivedTotal
+        } finally {
+            if (remoteId != 0) {
+                runCatching { sendPacket(A_CLSE, localId, remoteId) }
+            }
+        }
+    }
+
+    private data class RecoveryPartitionTarget(
+        val blockPath: String,
+        val sizeBytes: Long,
+        val useSu: Boolean,
+        val stagingFile: String
+    )
+
+    private fun detectRecoveryBlockDevice(
+        stagingFileName: String,
+        onLog: (String) -> Unit
+    ): RecoveryPartitionTarget {
+        val probeScript = """
+            UID=${'$'}(id -u 2>/dev/null || echo 2000)
+            USE_SU=0
+            if [ "${'$'}UID" != "0" ]; then
+              if su -c 'id -u' 2>/dev/null | grep -qx '0'; then
+                USE_SU=1
+              else
+                echo "NO_ROOT"
+                exit 0
+              fi
+            fi
+            run_cmd() {
+              if [ "${'$'}USE_SU" = "1" ]; then
+                su -c "${'$'}1"
+              else
+                sh -c "${'$'}1"
+              fi
+            }
+            SLOT=${'$'}(getprop ro.boot.slot_suffix 2>/dev/null)
+            PART=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/recovery\${'$'}SLOT /dev/block/bootdevice/by-name/recovery /dev/block/by-name/recovery\${'$'}SLOT /dev/block/by-name/recovery /dev/block/bootdevice/by-name/RECOVERY /dev/block/by-name/RECOVERY /dev/block/platform/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/by-name/recovery /dev/block/platform/*/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/*/by-name/recovery; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+            if [ -z "${'$'}PART" ]; then
+              VBOOT=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/vendor_boot\${'$'}SLOT /dev/block/by-name/vendor_boot\${'$'}SLOT /dev/block/platform/*/*/by-name/vendor_boot\${'$'}SLOT; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+              echo "NO_REC|${'$'}VBOOT"
+              exit 0
+            fi
+            SIZE=${'$'}(run_cmd "blockdev --getsize64 '${'$'}PART' 2>/dev/null || wc -c < '${'$'}PART' 2>/dev/null || echo 0")
+            STAGE=""
+            if [ -d /sdcard ] && (mkdir -p /sdcard/OTG_Flash 2>/dev/null || [ -d /sdcard/OTG_Flash ]); then
+              STAGE="/sdcard/OTG_Flash/$stagingFileName"
+            elif [ -d /data/local/tmp ]; then
+              STAGE="/data/local/tmp/$stagingFileName"
+            else
+              STAGE="/tmp/$stagingFileName"
+            fi
+            echo "OK|${'$'}PART|${'$'}SIZE|${'$'}USE_SU|${'$'}STAGE"
+        """.trimIndent().replace("\n", "; ")
+
+        val out = shell(probeScript, timeoutMs = 15000).trim()
+        val line = out.lineSequence().lastOrNull { it.isNotBlank() }.orEmpty()
+        if (line == "NO_ROOT") {
+            throw IllegalStateException(
+                "دسترسی Root روی ADB برای خواندن/نوشتن مستقیم پارتیشن recovery وجود ندارد. " +
+                    "گوشی مقصد را وارد ریکاوری کاستوم (TWRP / OrangeFox) کنید (یا روت Magisk/su داشته باشید)؛ برای بازگردانی می‌توانید از حالت Fastboot هم استفاده کنید."
+            )
+        }
+        if (line.startsWith("NO_REC|")) {
+            val vboot = line.substringAfter("NO_REC|", "").trim()
+            val extra = if (vboot.isNotBlank()) " (این دستگاه از پارتیشن یکپارچه vendor_boot برای ریکاوری استفاده می‌کند؛ از بخش Fastboot مدیریت کنید)" else ""
+            throw IllegalStateException("پارتیشن اختصاصی recovery روی گوشی مقصد پیدا نشد.$extra")
+        }
+        if (!line.startsWith("OK|")) {
+            throw IllegalStateException("امکان شناسایی پارتیشن recovery وجود نداشت ($line).")
+        }
+        val parts = line.split("|")
+        val blockPath = parts.getOrNull(1).orEmpty().trim()
+        val sizeBytes = parts.getOrNull(2)?.trim()?.toLongOrNull() ?: 0L
+        val useSu = parts.getOrNull(3)?.trim() == "1"
+        val stage = parts.getOrNull(4).orEmpty().trim().ifBlank { "/tmp/$stagingFileName" }
+        onLog("پارتیشن ریکاوری شناسایی شد: $blockPath (حجم=${if (sizeBytes > 0) "${sizeBytes / (1024 * 1024)} MB" else "نامشخص"} · su=$useSu) ✅")
+        return RecoveryPartitionTarget(blockPath, sizeBytes, useSu, stage)
+    }
+
+    private fun validateRecoveryImageForRestore(
+        resolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        onLog: (String) -> Unit
+    ) {
+        val header = ByteArray(512)
+        val readCount = resolver.openInputStream(uri)?.use { it.read(header) } ?: -1
+        if (readCount <= 0) {
+            throw IllegalStateException("فایل ایمیج انتخاب‌شده ($fileName) قابل خواندن نیست یا خالی است.")
+        }
+        if (readCount >= 4 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+            header[2] == 0x03.toByte() && header[3] == 0x04.toByte()
+        ) {
+            throw IllegalStateException("فایل «$fileName» یک آرشیو ZIP است، نه فایل .img! برای بازگردانی ریکاوری باید فایل استخراج‌شده .img را انتخاب کنید.")
+        }
+        if ((readCount >= 4 && header[0] == 0x04.toByte() && header[1] == 0x22.toByte() &&
+                header[2] == 0x4D.toByte() && header[3] == 0x18.toByte()) ||
+            (readCount >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) ||
+            (readCount >= 263 && String(header, 257, 5, Charsets.US_ASCII) == "ustar")
+        ) {
+            throw IllegalStateException("فایل «$fileName» فشرده (LZ4 / GZIP / TAR) است! ابتدا فایل recovery.img را استخراج کنید.")
+        }
+        val kind = when {
+            readCount >= 8 && String(header, 0, 8, Charsets.US_ASCII) == "ANDROID!" -> "Android Boot/Recovery Image (ANDROID!)"
+            readCount >= 4 && String(header, 0, 4, Charsets.US_ASCII) == "AVB0" -> "Android Verified Boot Image (AVB0)"
+            else -> "Raw Recovery Image (.img)"
+        }
+        onLog("بررسی فایل بازگردانی ($fileName): $kind ✅")
+    }
+
+    fun backupRecoveryToUri(
+        resolver: ContentResolver,
+        destUri: Uri,
+        destName: String,
+        onLog: (String) -> Unit,
+        onProgress: (doneBytes: Long, totalBytes: Long) -> Unit,
+        isCancelled: () -> Boolean = { false }
+    ): Long {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در حالت ADB Sideload امکان بکاپ گرفتن نیست؛ ابتدا Sideload را لغو کنید.")
+        }
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+        val target = detectRecoveryBlockDevice("otg_recovery_backup.img", onLog)
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+
+        val ddRaw = "dd if=\"${target.blockPath}\" of=\"${target.stagingFile}\" bs=1048576 2>&1 && chmod 0644 \"${target.stagingFile}\" && wc -c < \"${target.stagingFile}\""
+        val ddCmd = if (target.useSu) {
+            "su -c '${ddRaw.replace("'", "'\\''")}'"
+        } else {
+            ddRaw
+        }
+
+        try {
+            onLog("در حال خواندن و استخراج پارتیشن ریکاوری روی دستگاه مقصد...")
+            val dumpOut = shell(ddCmd, timeoutMs = 120000).trim()
+            if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+            val dumpedSize = dumpOut.lineSequence().lastOrNull { it.trim().all { ch -> ch.isDigit() } }?.trim()?.toLongOrNull()
+                ?: target.sizeBytes
+            if (dumpedSize <= 0L) {
+                throw IllegalStateException("استخراج پارتیشن ریکاوری ناموفق بود: $dumpOut")
+            }
+            onLog("ایمیج موقت ریکاوری استخراج شد (${dumpedSize / (1024 * 1024)} MB) — شروع انتقال به گوشی میزبان ($destName)...")
+            return pullToUri(
+                resolver = resolver,
+                remotePath = target.stagingFile,
+                destUri = destUri,
+                expectedSize = dumpedSize,
+                onLog = onLog,
+                onProgress = onProgress,
+                isCancelled = isCancelled
+            )
+        } finally {
+            val rmCmd = if (target.useSu) "su -c 'rm -f \"${target.stagingFile}\"'" else "rm -f \"${target.stagingFile}\""
+            runCatching { shell(rmCmd, timeoutMs = 5000) }
+        }
+    }
+
+    fun restoreRecoveryFromUri(
+        resolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        fileSize: Long,
+        onLog: (String) -> Unit,
+        onProgress: (sent: Long, total: Long) -> Unit,
+        isCancelled: () -> Boolean = { false }
+    ): String {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در حالت ADB Sideload امکان فلش مستقیم پارتیشن .img نیست؛ Sideload را لغو کنید.")
+        }
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+        validateRecoveryImageForRestore(resolver, uri, fileName, onLog)
+        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+
+        val target = detectRecoveryBlockDevice("otg_recovery_restore.img", onLog)
+        if (target.sizeBytes > 0L && fileSize > target.sizeBytes) {
+            throw IllegalStateException(
+                "حجم فایل «$fileName» (${fileSize} بایت) از ظرفیت پارتیشن recovery دستگاه (${target.sizeBytes} بایت) بزرگ‌تر است!"
+            )
+        }
+
+        try {
+            pushUri(resolver, uri, target.stagingFile, fileSize, onLog, onProgress, isCancelled = isCancelled)
+            if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+            onLog("در حال نوشتن $fileName روی پارتیشن ${target.blockPath}...")
+            val writeRaw = "dd if=\"${target.stagingFile}\" of=\"${target.blockPath}\" bs=1048576 conv=fsync 2>&1 && sync"
+            val writeCmd = if (target.useSu) {
+                "su -c '${writeRaw.replace("'", "'\\''")}'"
+            } else {
+                writeRaw
+            }
+            val writeOut = shell(writeCmd, timeoutMs = 180000).trim()
+            onLog("بازگردانی پارتیشن ریکاوری با موفقیت انجام شد ✅\n${writeOut.take(200)}")
+            return writeOut
+        } finally {
+            val rmCmd = if (target.useSu) "su -c 'rm -f \"${target.stagingFile}\"'" else "rm -f \"${target.stagingFile}\""
+            runCatching { shell(rmCmd, timeoutMs = 5000) }
+        }
+    }
 }

@@ -165,7 +165,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.2"
+private const val APP_VERSION_LABEL = "v3.2.3"
 
 data class PickedFile(
     val uri: Uri,
@@ -762,6 +762,7 @@ class MainActivity : ComponentActivity() {
         var adbOutput by remember { mutableStateOf("") }
         var sideloadZipFile by remember { mutableStateOf<PickedFile?>(null) }
         var recoveryZipFile by remember { mutableStateOf<PickedFile?>(null) }
+        var recoveryRestoreFile by remember { mutableStateOf<PickedFile?>(null) }
         var adbPushFile by remember { mutableStateOf<PickedFile?>(null) }
         var adbPushRemotePath by remember { mutableStateOf("/sdcard/Download/") }
         var pendingApkToZipSource by remember { mutableStateOf<PickedFile?>(null) }
@@ -836,6 +837,87 @@ class MainActivity : ComponentActivity() {
                 adbPushFile = picked
                 adbPushRemotePath = "/sdcard/Download/${picked.name}"
                 addLog("ADB Push file selected: ${picked.name} (${formatBytes(picked.size)})")
+            }
+        }
+
+        val recoveryRestorePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val picked = resolvePickedFile(uri)
+                recoveryRestoreFile = picked
+                addLog("Recovery restore image selected: ${picked.name} (${formatBytes(picked.size)})")
+            }
+        }
+
+        val recoveryBackupCreateLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.CreateDocument("application/octet-stream")
+        ) { destUri ->
+            val adb = activeAdb
+            if (destUri != null && adb != null) {
+                scope.launch {
+                    resetOperationCancellation()
+                    isBusy = true
+                    progressFraction = 0.01f
+                    progressLabel = s.recoveryBackupStartBtn
+                    FlashForegroundService.update(
+                        this@MainActivity,
+                        s.recoveryBackupStartBtn,
+                        s.notifFlashKeepConnected,
+                        1
+                    )
+                    var lastPct = -1
+                    try {
+                        val destName = withContext(Dispatchers.IO) { resolvePickedFile(destUri).name }
+                        val savedBytes = withContext(Dispatchers.IO) {
+                            adb.backupRecoveryToUri(
+                                resolver = contentResolver,
+                                destUri = destUri,
+                                destName = destName,
+                                onLog = { addLog(it) },
+                                onProgress = { done, total ->
+                                    val frac = if (total > 0L) done.toFloat() / total.toFloat() else 0.2f
+                                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        FlashForegroundService.update(
+                                            this@MainActivity,
+                                            "Recovery Backup ($pct%)",
+                                            s.notifFlashKeepConnected,
+                                            pct
+                                        )
+                                    }
+                                    runOnUiThread {
+                                        if (!operationCancelled) {
+                                            progressFraction = frac.coerceIn(0.01f, 1f)
+                                            progressLabel = "$destName (${formatBytes(done)} / ${formatBytes(total)})"
+                                        }
+                                    }
+                                },
+                                isCancelled = { operationCancelled }
+                            )
+                        }
+                        progressFraction = 1f
+                        isStatusError = false
+                        statusMessage = s.recoveryBackupDoneMsg("$destName (${formatBytes(savedBytes)})")
+                    } catch (_: CancellationException) {
+                        runCatching { contentResolver.delete(destUri, null, null) }
+                        addLog(s.operationCancelledMsg)
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isStatusError = false
+                        statusMessage = s.operationCancelledMsg
+                    } catch (e: Exception) {
+                        runCatching { contentResolver.delete(destUri, null, null) }
+                        addLog("Recovery backup error: ${e.message}")
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isStatusError = true
+                        statusMessage = e.message ?: "Recovery Backup Error"
+                    } finally {
+                        FlashForegroundService.stop(this@MainActivity)
+                        resetOperationCancellation()
+                        isBusy = false
+                    }
+                }
             }
         }
 
@@ -1951,6 +2033,118 @@ class MainActivity : ComponentActivity() {
                                     "*/*"
                                 )
                             )
+                        },
+                        recoveryRestoreFile = recoveryRestoreFile,
+                        onBackupRecovery = {
+                            val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                            recoveryBackupCreateLauncher.launch("recovery-backup-$stamp.img")
+                        },
+                        onPickRecoveryRestoreFile = {
+                            recoveryRestorePicker.launch(arrayOf("application/octet-stream", "*/*"))
+                        },
+                        onClearRecoveryRestoreFile = {
+                            recoveryRestoreFile = null
+                            addLog("فایل بازگردانی ریکاوری از انتخاب حذف شد.")
+                        },
+                        onRestoreRecovery = {
+                            val srcFile = recoveryRestoreFile ?: return@AdbFastbootTab
+                            val adb = activeAdb
+                            val fb = activeFastboot
+                            if (adb == null && fb == null) return@AdbFastbootTab
+                            scope.launch {
+                                resetOperationCancellation()
+                                isBusy = true
+                                progressFraction = 0.01f
+                                progressLabel = "${s.recoveryRestoreStartBtn} (${srcFile.name})"
+                                FlashForegroundService.update(
+                                    this@MainActivity,
+                                    "Recovery Restore (${srcFile.name})",
+                                    s.notifFlashKeepConnected,
+                                    1
+                                )
+                                var lastPct = -1
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        if (adb != null && !adbModeState.equals("sideload", ignoreCase = true)) {
+                                            adb.restoreRecoveryFromUri(
+                                                resolver = contentResolver,
+                                                uri = srcFile.uri,
+                                                fileName = srcFile.name,
+                                                fileSize = srcFile.size,
+                                                onLog = { addLog(it) },
+                                                onProgress = { sent, total ->
+                                                    val frac = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
+                                                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                                    if (pct != lastPct) {
+                                                        lastPct = pct
+                                                        FlashForegroundService.update(
+                                                            this@MainActivity,
+                                                            "Recovery Restore ($pct%)",
+                                                            s.notifFlashKeepConnected,
+                                                            pct
+                                                        )
+                                                    }
+                                                    runOnUiThread {
+                                                        if (!operationCancelled) {
+                                                            progressFraction = frac.coerceIn(0f, 1f)
+                                                            progressLabel = "${srcFile.name} (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                        }
+                                                    }
+                                                },
+                                                isCancelled = { operationCancelled }
+                                            )
+                                        } else if (fb != null) {
+                                            fb.flashUri(
+                                                resolver = contentResolver,
+                                                partition = "recovery",
+                                                uri = srcFile.uri,
+                                                fileName = srcFile.name,
+                                                fileSize = srcFile.size,
+                                                onLog = { addLog(it) },
+                                                onProgress = { sent, total ->
+                                                    val frac = if (total > 0L) sent.toFloat() / total.toFloat() else 0f
+                                                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                                    if (pct != lastPct) {
+                                                        lastPct = pct
+                                                        FlashForegroundService.update(
+                                                            this@MainActivity,
+                                                            "Fastboot Recovery ($pct%)",
+                                                            s.notifFlashKeepConnected,
+                                                            pct
+                                                        )
+                                                    }
+                                                    runOnUiThread {
+                                                        if (!operationCancelled) {
+                                                            progressFraction = frac.coerceIn(0f, 1f)
+                                                            progressLabel = "recovery (${formatBytes(sent)} / ${formatBytes(total)})"
+                                                        }
+                                                    }
+                                                },
+                                                isCancelled = { operationCancelled }
+                                            )
+                                        }
+                                    }
+                                    progressFraction = 1f
+                                    isStatusError = false
+                                    statusMessage = s.recoveryRestoreDoneMsg(srcFile.name)
+                                } catch (_: CancellationException) {
+                                    addLog(s.operationCancelledMsg)
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = false
+                                    statusMessage = s.operationCancelledMsg
+                                } catch (e: Exception) {
+                                    addLog("Recovery restore error: ${e.message}")
+                                    progressFraction = 0f
+                                    progressLabel = ""
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Recovery Restore Error"
+                                } finally {
+                                    FlashForegroundService.stop(this@MainActivity)
+                                    resetOperationCancellation()
+                                    isBusy = false
+                                }
+                            }
                         },
                         fastbootFile = fastbootFile,
                         fastbootPartition = fastbootPartition,
@@ -3279,6 +3473,11 @@ class MainActivity : ComponentActivity() {
         onClearAdbPushFile: () -> Unit,
         onSendAdbPush: () -> Unit,
         onPickAndInstallApk: () -> Unit,
+        recoveryRestoreFile: PickedFile?,
+        onBackupRecovery: () -> Unit,
+        onPickRecoveryRestoreFile: () -> Unit,
+        onClearRecoveryRestoreFile: () -> Unit,
+        onRestoreRecovery: () -> Unit,
         fastbootFile: PickedFile?,
         fastbootPartition: String,
         fastbootInfo: FastbootDeviceInfo?,
@@ -3664,6 +3863,144 @@ class MainActivity : ComponentActivity() {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(s.adbInstallApkBtn, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+
+            // Recovery Partition Backup & Restore Card (.img)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            ) {
+                var pendingRecoveryRestoreConfirm by remember { mutableStateOf(false) }
+
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Security,
+                            contentDescription = null,
+                            tint = Color(0xFFA78BFA),
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Text(
+                            text = s.recoveryBackupCardTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = Color.White
+                        )
+                    }
+
+                    Text(
+                        text = s.recoveryBackupCardDesc,
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                        lineHeight = 17.sp
+                    )
+
+                    Button(
+                        onClick = onBackupRecovery,
+                        enabled = adbReady && !isSideloadMode,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.recoveryBackupStartBtn, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    HorizontalDivider(color = Color(0xFF1F2937))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickRecoveryRestoreFile,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = recoveryRestoreFile?.let { "${it.name} (${formatBytes(it.size)})" }
+                                    ?: s.recoveryRestorePickBtn,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (recoveryRestoreFile != null && !isBusy) {
+                            IconButton(onClick = onClearRecoveryRestoreFile) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = s.clearBtn,
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { pendingRecoveryRestoreConfirm = true },
+                        enabled = recoveryRestoreFile != null && ((adbReady && !isSideloadMode) || fbReady),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = s.recoveryRestoreStartBtn,
+                            fontSize = 12.sp,
+                            color = Color(0xFFC4B5FD),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (pendingRecoveryRestoreConfirm && recoveryRestoreFile != null) {
+                        val fileName = recoveryRestoreFile.name
+                        AlertDialog(
+                            onDismissRequest = { pendingRecoveryRestoreConfirm = false },
+                            containerColor = Color(0xFF111827),
+                            titleContentColor = Color.White,
+                            textContentColor = Color(0xFFCBD5E1),
+                            icon = {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = Color(0xFFFBBF24),
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            },
+                            title = { Text(s.recoveryRestoreConfirmTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+                            text = { Text(s.recoveryRestoreConfirmBody(fileName), fontSize = 12.sp, lineHeight = 19.sp) },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        pendingRecoveryRestoreConfirm = false
+                                        onRestoreRecovery()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED))
+                                ) {
+                                    Text(s.recoveryRestoreConfirmBtn)
+                                }
+                            },
+                            dismissButton = {
+                                OutlinedButton(onClick = { pendingRecoveryRestoreConfirm = false }) {
+                                    Text(s.closeBtn)
+                                }
+                            }
+                        )
                     }
                 }
             }

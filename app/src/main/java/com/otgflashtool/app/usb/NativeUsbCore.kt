@@ -367,9 +367,26 @@ object NativeUsbCore {
             throw IllegalStateException("کانال Bulk IN/OUT روی دستگاه یافت نشد.")
         }
 
-        if (!conn.claimInterface(dataIface, true)) {
-            conn.close()
-            throw IllegalStateException("تصاحب اینترفیس داده #${dataIface.id} ناموفق بود.")
+        val connAndClaimed = claimInterfaceWithRetry(
+            usbManager = usbManager,
+            device = device,
+            initialConn = conn,
+            iface = dataIface,
+            allowSetConfig = protocol != DetectedProtocol.DOWNLOAD_MODE,
+            onLog = onLog
+        )
+        val activeConn = connAndClaimed.first
+        val claimedPrimary = connAndClaimed.second
+
+        if (!claimedPrimary) {
+            val ifSummary = summarizeInterfaces(device)
+            activeConn.close()
+            throw IllegalStateException(
+                "تصاحب اینترفیس داده #${dataIface.id} ناموفق بود ($protocol). " +
+                    "برنامه یا سرویس دیگری روی گوشی میزبان (مثل MTP / File Manager یا یک ابزار USB دیگر) دسترسی این پورت را گرفته است. " +
+                    "تمام برنامه‌های USB/OTG دیگر را ببندید، حالت USB گوشی مقصد را از File Transfer به PTP یا Charging Only (با USB Debugging روشن) تغییر دهید و دوباره اسکن بزنید. " +
+                    "[$ifSummary]"
+            )
         }
 
         // For composite Samsung ADB + CDC-ACM Modem devices, also claim the companion CDC-ACM interface cleanly
@@ -378,7 +395,7 @@ object NativeUsbCore {
             compCdcData != null &&
             compCdcData.id != dataIface.id
         if (attachCompanionCdc && compCdcData != null) {
-            val claimedCompanion = runCatching { conn.claimInterface(compCdcData, true) }.getOrDefault(false)
+            val claimedCompanion = runCatching { activeConn.claimInterface(compCdcData, true) }.getOrDefault(false)
             if (!claimedCompanion) {
                 compCdcCtrl = null
                 compCdcData = null
@@ -394,7 +411,7 @@ object NativeUsbCore {
 
         val binding = UsbBinding(
             device = device,
-            connection = conn,
+            connection = activeConn,
             protocol = protocol,
             driverProfile = profile,
             dataInterface = dataIface,
@@ -433,6 +450,60 @@ object NativeUsbCore {
         )
 
         return binding
+    }
+
+    private fun claimInterfaceWithRetry(
+        usbManager: UsbManager,
+        device: UsbDevice,
+        initialConn: UsbDeviceConnection,
+        iface: UsbInterface,
+        allowSetConfig: Boolean,
+        onLog: (String) -> Unit
+    ): Pair<UsbDeviceConnection, Boolean> {
+        var currentConn = initialConn
+        if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
+            return currentConn to true
+        }
+
+        onLog("تلاش مجدد برای تصاحب اینترفیس #${iface.id} (انتظار رهاسازی سرویس‌های سیستمی USB)...")
+        runCatching { Thread.sleep(180) }
+        if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
+            return currentConn to true
+        }
+
+        if (allowSetConfig && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && device.configurationCount > 0) {
+            val setCfg = runCatching { currentConn.setConfiguration(device.getConfiguration(0)) }.getOrDefault(false)
+            onLog("تنظیم مجدد پیکربندی USB (setConfiguration=$setCfg)...")
+            runCatching { Thread.sleep(140) }
+            if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
+                return currentConn to true
+            }
+        }
+
+        runCatching { currentConn.close() }
+        runCatching { Thread.sleep(240) }
+        val reopened = usbManager.openDevice(device) ?: return currentConn to false
+        currentConn = reopened
+        val okForce = runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)
+        if (okForce) return currentConn to true
+        val okSoft = runCatching { currentConn.claimInterface(iface, false) }.getOrDefault(false)
+        return currentConn to okSoft
+    }
+
+    private fun summarizeInterfaces(device: UsbDevice): String {
+        val parts = mutableListOf<String>()
+        for (i in 0 until device.interfaceCount) {
+            val f = device.getInterface(i)
+            parts.add(
+                "#${f.id}:0x%02X/0x%02X/0x%02X(%dep)".format(
+                    f.interfaceClass,
+                    f.interfaceSubclass,
+                    f.interfaceProtocol,
+                    f.endpointCount
+                )
+            )
+        }
+        return parts.joinToString(", ")
     }
 
     private fun findBulkEndpoints(iface: UsbInterface): Pair<UsbEndpoint?, UsbEndpoint?> {
