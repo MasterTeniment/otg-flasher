@@ -159,6 +159,8 @@ private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v1"
 private const val KEY_LANGUAGE = "app_language_code"
 private const val KEY_LANGUAGE_CHOSEN = "app_language_chosen"
 private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+private const val KEY_NOTIF_PROMPTED = "notif_prompted_v1"
+private const val KEY_LAST_CRASH_TRACE = "last_crash_trace_v1"
 private const val GITHUB_REPO_URL = "https://github.com/MasterTeniment/otg-flasher"
 private const val GITHUB_RELEASES_URL = "https://github.com/MasterTeniment/otg-flasher/releases"
 private const val GITHUB_ISSUES_URL = "https://github.com/MasterTeniment/otg-flasher/issues/new"
@@ -168,7 +170,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.9"
+private const val APP_VERSION_LABEL = "v3.2.10"
 
 data class PickedFile(
     val uri: Uri,
@@ -191,7 +193,7 @@ private val FIRMWARE_SLOTS = listOf(
 )
 
 class MainActivity : ComponentActivity() {
-    private lateinit var usbManager: UsbManager
+    private var usbManager: UsbManager? = null
     private val logs = mutableStateListOf<String>()
     private val attachedDevices = mutableStateListOf<UsbDevice>()
     private var activeBinding by mutableStateOf<UsbBinding?>(null)
@@ -231,8 +233,47 @@ class MainActivity : ComponentActivity() {
     private var isCheckingUpdate by mutableStateOf(false)
     private var showBugReportDialog by mutableStateOf(false)
     private var bugReportNote by mutableStateOf("")
+    private var lastCrashTraceState by mutableStateOf<String?>(null)
+    private var showCrashDialog by mutableStateOf(false)
 
+    private val timeFormatLock = Any()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private fun formatTimestamp(): String = synchronized(timeFormatLock) {
+        timeFormat.format(Date())
+    }
+
+    private fun installCrashReporter() {
+        val currentDefault = Thread.getDefaultUncaughtExceptionHandler()
+        if (currentDefault is CrashSavingExceptionHandler) return
+        Thread.setDefaultUncaughtExceptionHandler(
+            CrashSavingExceptionHandler(applicationContext, currentDefault)
+        )
+    }
+
+    private class CrashSavingExceptionHandler(
+        private val appContext: Context,
+        private val previousHandler: Thread.UncaughtExceptionHandler?
+    ) : Thread.UncaughtExceptionHandler {
+        override fun uncaughtException(thread: Thread, throwable: Throwable) {
+            runCatching {
+                val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                val report = buildString {
+                    appendLine("Version: $APP_VERSION_LABEL")
+                    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
+                    appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+                    appendLine("Time: $ts · Thread: ${thread.name}")
+                    appendLine()
+                    appendLine(throwable.stackTraceToString().take(8000))
+                }
+                appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_LAST_CRASH_TRACE, report)
+                    .commit()
+            }
+            previousHandler?.uncaughtException(thread, throwable)
+        }
+    }
 
     private fun strings(): UiStrings = AppStrings.of(currentLanguage)
 
@@ -305,16 +346,24 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashReporter()
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
-        hasUsbHostFeature = packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
+        runCatching { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        usbManager = runCatching { getSystemService(Context.USB_SERVICE) as? UsbManager }.getOrNull()
+        hasUsbHostFeature = runCatching {
+            packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
+        }.getOrDefault(false)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         currentLanguage = AppLanguage.fromCode(prefs.getString(KEY_LANGUAGE, "fa"))
         val langChosen = prefs.getBoolean(KEY_LANGUAGE_CHOSEN, false)
         disclaimerAlreadyAccepted = prefs.getBoolean(KEY_DISCLAIMER_ACCEPTED, false)
         autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        val savedCrashTrace = prefs.getString(KEY_LAST_CRASH_TRACE, null)?.takeIf { it.isNotBlank() }
+        if (savedCrashTrace != null) {
+            lastCrashTraceState = savedCrashTrace
+            showCrashDialog = true
+        }
 
         // First launch order: 1) Ask Language (FA / EN) -> 2) Show Safety Disclaimer in chosen language
         if (!langChosen) {
@@ -332,8 +381,20 @@ class MainActivity : ComponentActivity() {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
-        ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val registered = runCatching {
+            ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.isSuccess
+        if (!registered) {
+            runCatching {
+                ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            }.onFailure { err ->
+                addLog("Warning: USB receiver registration fallback failed (${err.message}).")
+            }
+        }
 
+        if (savedCrashTrace != null) {
+            addLog("⚠️ گزارش خطای اجرای قبلی بازیابی شد (در پنجره بازیابی قابل کپی و ارسال است).")
+        }
         addLog("OTG FlashTool $APP_VERSION_LABEL ready (USB Host API · SAF · ForegroundService · Loke v2/v3 · ADB/Fastboot).")
         addLog("Host: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}) · USB Host=$hasUsbHostFeature")
         refreshUsbDevices()
@@ -442,8 +503,8 @@ class MainActivity : ComponentActivity() {
                         addLog("Update check: current=${res.currentVersion}, latest=${res.latestTag}, updateAvailable=${res.isUpdateAvailable}")
                     }
                 }
-            } catch (e: Exception) {
-                val msg = e.message ?: "Network error"
+            } catch (t: Throwable) {
+                val msg = t.message ?: t::class.java.simpleName
                 runOnUiThread {
                     if (!quiet) {
                         updateCheckError = msg
@@ -467,13 +528,16 @@ class MainActivity : ComponentActivity() {
             hasUsbHost = hasUsbHostFeature,
             attachedSummary = attachedSummary,
             userNote = userNote,
-            logs = logs.toList()
+            logs = logs.toList(),
+            lastCrashTrace = lastCrashTraceState.orEmpty()
         )
     }
 
     private fun copyTextToClipboard(label: String, text: String, toastMessage: String) {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+        }
         statusMessage = toastMessage
         addLog(toastMessage)
     }
@@ -492,17 +556,20 @@ class MainActivity : ComponentActivity() {
 
     private fun extractUsbDevice(intent: Intent?): UsbDevice? {
         if (intent == null) return null
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+        }.getOrNull()
     }
 
     private fun addLog(message: String) {
-        val ts = timeFormat.format(Date())
+        val ts = formatTimestamp()
         runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
             logs.add(0, "[$ts] $message")
             if (logs.size > 350) {
                 logs.removeAt(logs.lastIndex)
@@ -514,11 +581,12 @@ class MainActivity : ComponentActivity() {
         val list = NativeUsbCore.listAttachedDevices(usbManager)
         val ui = strings()
         runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
             attachedDevices.clear()
             attachedDevices.addAll(list)
             val hasActive = activeBinding != null || activeDownloadMode != null
             if (list.isEmpty() && !hasActive) {
-                statusMessage = if (hasUsbHostFeature) ui.usbNoDevice else ui.usbNoHostWarning
+                statusMessage = if (hasUsbHostFeature && usbManager != null) ui.usbNoDevice else ui.usbNoHostWarning
             } else if (!hasActive) {
                 val allStorage = list.all { NativeUsbCore.detectProtocol(it) == DetectedProtocol.USB_MASS_STORAGE }
                 if (allStorage) {
@@ -544,6 +612,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestPermissionAndConnect(device: UsbDevice) {
+        val mgr = usbManager ?: run {
+            isStatusError = true
+            statusMessage = strings().usbNoHostWarning
+            addLog("USB Host service is unavailable on this device.")
+            return
+        }
         if (NativeUsbCore.detectProtocol(device) == DetectedProtocol.USB_MASS_STORAGE) {
             val desc = NativeUsbCore.describeDevice(device)
             addLog("فلش مموری USB شناسایی شد ($desc) — برای خواندن فایل‌های فلش بدون قطع شدن درایور usb-storage از مرورگر SAF استفاده کنید.")
@@ -551,18 +625,26 @@ class MainActivity : ComponentActivity() {
             statusMessage = strings().usbMassStorageStatus(desc)
             return
         }
-        if (usbManager.hasPermission(device)) {
+        val alreadyPermitted = runCatching { mgr.hasPermission(device) }.getOrDefault(false)
+        if (alreadyPermitted) {
             connectToDevice(device)
         } else {
             addLog("Requesting USB Host permission for ${NativeUsbCore.describeDevice(device)}...")
-            val explicitIntent = Intent(ACTION_USB_PERMISSION).setPackage(packageName)
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
+            runCatching {
+                val explicitIntent = Intent(ACTION_USB_PERMISSION).setPackage(packageName)
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = PendingIntent.getBroadcast(this, device.deviceId, explicitIntent, flags)
+                mgr.requestPermission(device, pendingIntent)
+            }.onFailure { err ->
+                val msg = err.message ?: err::class.java.simpleName
+                addLog("USB permission request failed: $msg")
+                isStatusError = true
+                statusMessage = msg
             }
-            val pendingIntent = PendingIntent.getBroadcast(this, device.deviceId, explicitIntent, flags)
-            usbManager.requestPermission(device, pendingIntent)
         }
     }
 
@@ -647,14 +729,15 @@ class MainActivity : ComponentActivity() {
                         Thread { runCatching { dl.closeTransport() } }.start()
                     }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 if (!promoted) dl?.closeTransport()
                 if (usbConnectEpoch.get() == epoch) {
-                    addLog("Wireless connection error: ${e.message ?: "unknown"}")
+                    val msg = t.message ?: t::class.java.simpleName
+                    addLog("Wireless connection error: $msg")
                     runOnUiThread {
                         if (usbConnectEpoch.get() == epoch) {
                             isStatusError = true
-                            statusMessage = e.message ?: "Wireless Connection Error"
+                            statusMessage = msg
                         }
                     }
                 }
@@ -706,8 +789,9 @@ class MainActivity : ComponentActivity() {
                 runCatching { prevBinding?.close() }
                 if (usbConnectEpoch.get() != epoch) return@Thread
 
-                val targetDevice = usbManager.deviceList.values.firstOrNull { it.deviceId == device.deviceId } ?: device
-                val binding = NativeUsbCore.bindDevice(usbManager, targetDevice) { addLog(it) }
+                val mgr = usbManager ?: throw IllegalStateException("Android USB Host service unavailable.")
+                val targetDevice = mgr.deviceList?.values?.firstOrNull { it.deviceId == device.deviceId } ?: device
+                val binding = NativeUsbCore.bindDevice(mgr, targetDevice) { addLog(it) }
                 pendingBinding = binding
                 if (usbConnectEpoch.get() != epoch) {
                     binding.close()
@@ -826,16 +910,17 @@ class MainActivity : ComponentActivity() {
                         throw IllegalStateException("No flashable protocol (Download Mode / ADB / Fastboot / Samsung AT) found on device.")
                     }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 if (!promoted) {
                     runCatching { pendingBinding?.close() }
                 }
                 if (usbConnectEpoch.get() == epoch) {
-                    addLog("Connection error: ${e.message ?: "unknown"}")
+                    val msg = t.message ?: t::class.java.simpleName
+                    addLog("Connection error: $msg")
                     runOnUiThread {
                         if (usbConnectEpoch.get() == epoch) {
                             isStatusError = true
-                            statusMessage = e.message ?: "USB connection error"
+                            statusMessage = msg
                         }
                     }
                 }
@@ -932,9 +1017,13 @@ class MainActivity : ComponentActivity() {
 
         LaunchedEffect(disclaimerAlreadyAccepted) {
             if (disclaimerAlreadyAccepted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val alreadyPrompted = prefs.getBoolean(KEY_NOTIF_PROMPTED, false)
                 val perm = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS)
-                if (perm != PackageManager.PERMISSION_GRANTED) {
-                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                if (!alreadyPrompted && perm != PackageManager.PERMISSION_GRANTED) {
+                    prefs.edit().putBoolean(KEY_NOTIF_PROMPTED, true).apply()
+                    kotlinx.coroutines.delay(350)
+                    runCatching { notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
                 }
             }
         }
@@ -1378,6 +1467,27 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        if (showCrashDialog && !lastCrashTraceState.isNullOrBlank()) {
+            CrashRecoveryDialog(
+                s = s,
+                crashTrace = lastCrashTraceState.orEmpty(),
+                onCopyTrace = {
+                    copyTextToClipboard("OTG FlashTool Crash Trace", lastCrashTraceState.orEmpty(), s.crashCopiedMsg)
+                },
+                onOpenBugReport = {
+                    showCrashDialog = false
+                    showBugReportDialog = true
+                },
+                onDismiss = {
+                    showCrashDialog = false
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .remove(KEY_LAST_CRASH_TRACE)
+                        .apply()
+                }
+            )
+        }
+
         if (showBugReportDialog) {
             BugReportDialog(
                 s = s,
@@ -1673,13 +1783,16 @@ class MainActivity : ComponentActivity() {
                 }
 
                 fun startMultiTargetHubFlashConfirmed() {
+                    val mgr = usbManager ?: return
                     val selectedInputs = collectSelectedSlotInputs()
                     if (selectedInputs.isEmpty()) return
                     val usbTargets = attachedDevices.filter {
                         NativeUsbCore.detectProtocol(it) == DetectedProtocol.DOWNLOAD_MODE
                     }
                     if (usbTargets.size < 2) return
-                    val unpermitted = usbTargets.firstOrNull { !usbManager.hasPermission(it) }
+                    val unpermitted = usbTargets.firstOrNull { dev ->
+                        !runCatching { mgr.hasPermission(dev) }.getOrDefault(false)
+                    }
                     if (unpermitted != null) {
                         addLog("نیاز به تایید مجوز USB برای ${NativeUsbCore.describeDevice(unpermitted)} جهت فلش چنددستگاهی.")
                         requestPermissionAndConnect(unpermitted)
@@ -1712,12 +1825,13 @@ class MainActivity : ComponentActivity() {
                                         async(Dispatchers.IO) {
                                             var extraBinding: UsbBinding? = null
                                             try {
+                                                val currentDl = activeDownloadMode
                                                 val activeMatches =
-                                                    activeBinding?.device?.deviceId == dev.deviceId && activeDownloadMode != null
-                                                val dl = if (activeMatches) {
-                                                    activeDownloadMode!!
+                                                    activeBinding?.device?.deviceId == dev.deviceId && currentDl != null
+                                                val dl = if (activeMatches && currentDl != null) {
+                                                    currentDl
                                                 } else {
-                                                    val b = NativeUsbCore.bindDevice(usbManager, dev) { addLog("[$tag] $it") }
+                                                    val b = NativeUsbCore.bindDevice(mgr, dev) { addLog("[$tag] $it") }
                                                     extraBinding = b
                                                     DownloadModeProtocol(b)
                                                 }
@@ -4860,8 +4974,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    if (pendingEdlTarget != null) {
-                        val edlSource = pendingEdlTarget!!
+                    pendingEdlTarget?.let { edlSource ->
                         AlertDialog(
                             onDismissRequest = { pendingEdlTarget = null },
                             containerColor = Color(0xFF111827),
@@ -4959,8 +5072,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    if (pendingOemCmd != null) {
-                        val cmdToRun = pendingOemCmd!!
+                    pendingOemCmd?.let { cmdToRun ->
                         AlertDialog(
                             onDismissRequest = { pendingOemCmd = null },
                             title = { Text(s.fastbootOemConfirmTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
@@ -5677,6 +5789,86 @@ class MainActivity : ComponentActivity() {
                     Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(s.bugReportSendEmailBtn, fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = onDismiss) {
+                    Text(s.closeBtn, fontSize = 12.sp)
+                }
+            }
+        )
+    }
+
+    @Composable
+    private fun CrashRecoveryDialog(
+        s: UiStrings,
+        crashTrace: String,
+        onCopyTrace: () -> Unit,
+        onOpenBugReport: () -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = Color(0xFF111827),
+            titleContentColor = Color.White,
+            textContentColor = Color(0xFFCBD5E1),
+            icon = {
+                Icon(
+                    Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = Color(0xFFEF4444),
+                    modifier = Modifier.size(30.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = s.crashDialogTitle,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = s.crashDialogSubtitle,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(200.dp)
+                            .background(Color(0xFF020617), RoundedCornerShape(10.dp))
+                            .border(1.dp, Color(0xFF334155), RoundedCornerShape(10.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = crashTrace,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = Color(0xFFFCA5A5),
+                            lineHeight = 14.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onCopyTrace,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.crashCopyBtn, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onOpenBugReport,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
+                ) {
+                    Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(s.crashSendBugBtn, fontSize = 12.sp)
                 }
             },
             dismissButton = {

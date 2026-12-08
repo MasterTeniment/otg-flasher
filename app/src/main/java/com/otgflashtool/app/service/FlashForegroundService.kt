@@ -45,13 +45,15 @@ class FlashForegroundService : Service() {
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
 
         acquireWakeLock()
-        val notification = buildNotification(title, detail, progress)
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
+        runCatching {
+            val notification = buildNotification(title, detail, progress)
+            val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
         return START_NOT_STICKY
     }
 
@@ -63,9 +65,11 @@ class FlashForegroundService : Service() {
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OTGFlashTool::UsbTransferLock").apply {
-            setReferenceCounted(false)
-            acquire(60 * 60 * 1000L) // Max 60 minutes safety cap
+        runCatching {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OTGFlashTool::UsbTransferLock").apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L) // Max 60 minutes safety cap
+            }
         }
     }
 
@@ -81,16 +85,18 @@ class FlashForegroundService : Service() {
 
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "عملیات انتقال USB OTG",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "نمایش پیشرفت انتقال فایل و جلوگیری از توقف برنامه حین فلش"
-                setSound(null, null)
+            runCatching {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "عملیات انتقال USB OTG",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "نمایش پیشرفت انتقال فایل و جلوگیری از توقف برنامه حین فلش"
+                    setSound(null, null)
+                }
+                nm.createNotificationChannel(channel)
             }
-            nm.createNotificationChannel(channel)
         }
     }
 

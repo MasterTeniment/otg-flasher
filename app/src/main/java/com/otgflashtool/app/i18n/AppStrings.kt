@@ -276,7 +276,13 @@ data class UiStrings(
     val contactEmailCopied: String,
     val complianceCardTitle: String,
     val complianceBody: String,
-    val showDisclaimerAgain: String
+    val showDisclaimerAgain: String,
+    // Crash recovery dialog
+    val crashDialogTitle: String,
+    val crashDialogSubtitle: String,
+    val crashCopyBtn: String,
+    val crashSendBugBtn: String,
+    val crashCopiedMsg: String
 )
 
 object AppStrings {
@@ -610,7 +616,12 @@ object AppStrings {
             "• ارسال لاگ و گزارش باگ کاملاً ارادی و با کلیک کاربر (از طریق ایمیل یا کپی متن) انجام می‌شود و هیچ اطلاعاتی خودکار ارسال نمی‌گردد.\n" +
             "• انتخاب فایل‌ها از طریق Storage Access Framework (SAF) — بدون درخواست مجوز حساس MANAGE_EXTERNAL_STORAGE.\n" +
             "• مجهز به Foreground Service با نوتیفیکیشن شفاف پیشرفت برای جلوگیری از توقف وسط فلش.",
-        showDisclaimerAgain = "مشاهده مجدد هشدار ایمنی و سلب مسئولیت"
+        showDisclaimerAgain = "مشاهده مجدد هشدار ایمنی و سلب مسئولیت",
+        crashDialogTitle = "گزارش خطای اجرای قبلی",
+        crashDialogSubtitle = "برنامه در اجرای قبلی به‌صورت ناگهانی بسته شده است. جزئیات فنی خطا ذخیره شد تا قابل بررسی یا ارسال باشد:",
+        crashCopyBtn = "کپی متن خطا",
+        crashSendBugBtn = "ارسال گزارش باگ",
+        crashCopiedMsg = "متن خطای کرش در حافظه کپی شد"
     )
 
     private val en = UiStrings(
@@ -942,7 +953,12 @@ object AppStrings {
             "• Bug reports and logs are 100% user-initiated via Email or clipboard — nothing is ever uploaded silently.\n" +
             "• Uses Storage Access Framework (SAF / ACTION_OPEN_DOCUMENT) — no MANAGE_EXTERNAL_STORAGE permission.\n" +
             "• Runs an Android Foreground Service (dataSync) with live progress notification to prevent mid-flash termination.",
-        showDisclaimerAgain = "Review Safety Warning & Disclaimer"
+        showDisclaimerAgain = "Review Safety Warning & Disclaimer",
+        crashDialogTitle = "Previous Crash Log Detected",
+        crashDialogSubtitle = "The app closed unexpectedly on its last run. Full diagnostic details were captured for troubleshooting:",
+        crashCopyBtn = "Copy Crash Log",
+        crashSendBugBtn = "Send Bug Report",
+        crashCopiedMsg = "Crash stacktrace copied to clipboard"
     )
 
     fun of(lang: AppLanguage): UiStrings = if (lang == AppLanguage.EN) en else fa

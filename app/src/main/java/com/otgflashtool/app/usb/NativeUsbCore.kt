@@ -218,8 +218,9 @@ object NativeUsbCore {
     private const val CDC_CTRL_CLASS = 0x02
     private const val CDC_DATA_CLASS = 0x0A
 
-    fun listAttachedDevices(usbManager: UsbManager): List<UsbDevice> {
-        return usbManager.deviceList.values.toList()
+    fun listAttachedDevices(usbManager: UsbManager?): List<UsbDevice> {
+        if (usbManager == null) return emptyList()
+        return runCatching { usbManager.deviceList?.values?.toList() ?: emptyList() }.getOrDefault(emptyList())
     }
 
     fun detectProtocol(device: UsbDevice): DetectedProtocol {

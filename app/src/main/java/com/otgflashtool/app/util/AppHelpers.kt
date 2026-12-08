@@ -212,7 +212,8 @@ object BugReportBuilder {
         hasUsbHost: Boolean,
         attachedSummary: List<String>,
         userNote: String,
-        logs: List<String>
+        logs: List<String>,
+        lastCrashTrace: String = ""
     ): String {
         val recentLogs = logs.take(90).joinToString("\n").ifBlank { "(No logs recorded)" }
         val devicesText = if (attachedSummary.isEmpty()) "None" else attachedSummary.joinToString("\n  - ", prefix = "\n  - ")
@@ -225,6 +226,11 @@ object BugReportBuilder {
             appendLine("Android OS: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
             appendLine("USB Host Supported: $hasUsbHost")
             appendLine("Attached USB Devices: $devicesText")
+            if (lastCrashTrace.isNotBlank()) {
+                appendLine()
+                appendLine("--- Last Captured Crash Stacktrace ---")
+                appendLine(lastCrashTrace.take(6000))
+            }
             appendLine()
             appendLine("--- User Description ---")
             appendLine(noteClean)
