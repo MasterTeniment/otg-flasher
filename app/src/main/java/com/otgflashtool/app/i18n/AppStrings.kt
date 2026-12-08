@@ -211,6 +211,9 @@ data class UiStrings(
     val magiskConvertDone: (String) -> String,
     val magiskInvalidApkError: String,
     val sideloadTitle: String,
+    val sideloadReadyTitle: String,
+    val sideloadAutoSyncedNote: (String) -> String,
+    val adbToolsCollapsedInSideloadTitle: (Boolean) -> String,
     val sideloadPickZip: String,
     val sideloadFlashBtn: String,
     val sideloadDoneMsg: String,
@@ -476,6 +479,12 @@ object AppStrings {
         magiskConvertDone = { name -> "فایل فلش‌شدنی $name با موفقیت ساخته شد" },
         magiskInvalidApkError = "فایل انتخاب‌شده یک APK/ZIP معتبر نیست (هدر PK یافت نشد).",
         sideloadTitle = "فلش در ریکاوری کاستوم (ADB Sideload)",
+        sideloadReadyTitle = "حالت ADB Sideload فعال است — آماده فلش مستقیم",
+        sideloadAutoSyncedNote = { name -> "فایل «$name» به‌صورت خودکار برای Sideload آماده شد ✅" },
+        adbToolsCollapsedInSideloadTitle = { open ->
+            if (open) "بستن سایر ابزارهای غیرفعال در حالت Sideload"
+            else "نمایش سایر ابزارهای ADB / TWRP و Fastboot (غیرفعال در Sideload)"
+        },
         sideloadPickZip = "انتخاب فایل فلش‌شدنی (.zip / .apk) برای Sideload",
         sideloadFlashBtn = "ارسال و فلش (ADB Sideload)",
         sideloadDoneMsg = "ADB Sideload با موفقیت کامل شد",
@@ -803,6 +812,12 @@ object AppStrings {
         magiskConvertDone = { name -> "Flashable $name saved successfully" },
         magiskInvalidApkError = "Selected file is not a valid APK/ZIP archive (missing PK signature).",
         sideloadTitle = "Custom Recovery Flash (ADB Sideload)",
+        sideloadReadyTitle = "ADB Sideload Mode Active — Ready to Flash",
+        sideloadAutoSyncedNote = { name -> "Auto-loaded '$name' for ADB Sideload ✅" },
+        adbToolsCollapsedInSideloadTitle = { open ->
+            if (open) "Hide Other Tools (Disabled in Sideload Mode)"
+            else "Show Other ADB / TWRP & Fastboot Tools (Disabled in Sideload)"
+        },
         sideloadPickZip = "Select Flashable (.zip / .apk) for Sideload",
         sideloadFlashBtn = "Flash via ADB Sideload",
         sideloadDoneMsg = "ADB Sideload completed successfully",

@@ -168,7 +168,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.8"
+private const val APP_VERSION_LABEL = "v3.2.9"
 
 data class PickedFile(
     val uri: Uri,
@@ -856,6 +856,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun resolvePickedFile(uri: Uri): PickedFile {
+        runCatching {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         var name = "firmware.bin"
         var size = -1L
         contentResolver.query(
@@ -875,6 +878,11 @@ class MainActivity : ComponentActivity() {
         if (size <= 0L) {
             size = runCatching {
                 contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+            }.getOrDefault(0L)
+        }
+        if (size <= 0L) {
+            size = runCatching {
+                contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
             }.getOrDefault(0L)
         }
         return PickedFile(uri = uri, name = name, size = maxOf(0L, size), enabled = true)
@@ -1240,6 +1248,9 @@ class MainActivity : ComponentActivity() {
 
         val safFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
             if (treeUri != null) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
                 scope.launch {
                     isBusy = true
                     progressFraction = 0.25f
@@ -2444,7 +2455,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 resetOperationCancellation()
                                 isBusy = true
-                                progressFraction = 0.01f
+                                progressFraction = 0f
                                 progressLabel = s.notifFastbootTitle(part)
                                 FlashForegroundService.update(
                                     this@MainActivity,
@@ -2603,6 +2614,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         sideloadZipFile = sideloadZipFile,
+                        onSyncRecoveryZipToSideload = { synced ->
+                            sideloadZipFile = synced
+                            addLog(s.sideloadAutoSyncedNote(synced.name))
+                        },
                         onDownloadMagisk = {
                             addLog("Opening official Magisk GitHub Releases...")
                             openExternalUrl(MAGISK_RELEASES_URL)
@@ -3967,6 +3982,7 @@ class MainActivity : ComponentActivity() {
         onChangeSamCsc: (String) -> Unit,
         onRebootSamAt: () -> Unit,
         sideloadZipFile: PickedFile?,
+        onSyncRecoveryZipToSideload: (PickedFile) -> Unit,
         onDownloadMagisk: () -> Unit,
         onConvertMagiskApkToZip: () -> Unit,
         onPickSideloadZip: () -> Unit,
@@ -3979,6 +3995,18 @@ class MainActivity : ComponentActivity() {
         val fbReady = activeFastboot != null && !isBusy
         val samAtReady = activeAtModem != null && !isBusy
         var pendingEdlTarget by remember { mutableStateOf<String?>(null) }
+        var showOtherToolsInSideload by remember(isSideloadMode) { mutableStateOf(false) }
+        var sideloadAutoSynced by remember(isSideloadMode) { mutableStateOf(false) }
+
+        LaunchedEffect(isSideloadMode, recoveryZipFile, sideloadZipFile) {
+            if (isSideloadMode && sideloadZipFile == null && recoveryZipFile != null) {
+                val lowerName = recoveryZipFile.name.lowercase(Locale.US)
+                if (lowerName.endsWith(".zip") || lowerName.endsWith(".apk")) {
+                    onSyncRecoveryZipToSideload(recoveryZipFile)
+                    sideloadAutoSynced = true
+                }
+            }
+        }
 
         Column(
             modifier = Modifier
@@ -3987,6 +4015,153 @@ class MainActivity : ComponentActivity() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             usbStatusHeader()
+
+            if (isSideloadMode) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.5.dp, Color(0xFFF59E0B).copy(alpha = 0.7f), RoundedCornerShape(16.dp))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.UploadFile,
+                                contentDescription = null,
+                                tint = Color(0xFFFBBF24),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = s.sideloadReadyTitle,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = Color.White
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF451A03), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = s.adbModeBadge(adbMode),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFFCD34D)
+                            )
+                        }
+
+                        Text(
+                            text = s.adbSideloadModeHint,
+                            fontSize = 11.sp,
+                            color = Color(0xFFFDE68A),
+                            lineHeight = 16.sp
+                        )
+
+                        if (sideloadAutoSynced && sideloadZipFile != null) {
+                            Text(
+                                text = s.sideloadAutoSyncedNote(sideloadZipFile.name),
+                                fontSize = 11.sp,
+                                color = Color(0xFF34D399),
+                                lineHeight = 16.sp
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onPickSideloadZip,
+                                enabled = !isBusy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = sideloadZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.sideloadPickZip,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (sideloadZipFile != null && !isBusy) {
+                                IconButton(onClick = onClearSideloadZip) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = s.clearBtn,
+                                        tint = Color(0xFFFCA5A5),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = onStartSideload,
+                            enabled = adbReady && sideloadZipFile != null,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(s.sideloadFlashBtn, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        OutlinedButton(
+                            onClick = onCancelTwrpSideload,
+                            enabled = adbReady,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = s.twrpCancelSideloadBtn,
+                                tint = Color(0xFFFCD34D),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = s.twrpCancelSideloadBtn,
+                                fontSize = 12.sp,
+                                color = Color(0xFFFCD34D),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = { showOtherToolsInSideload = !showOtherToolsInSideload },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = if (showOtherToolsInSideload) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = s.adbToolsCollapsedInSideloadTitle(showOtherToolsInSideload),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (!isSideloadMode || showOtherToolsInSideload) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
                 shape = RoundedCornerShape(16.dp),
@@ -5018,79 +5193,59 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    HorizontalDivider(color = Color(0xFF1F2937))
+                    if (!isSideloadMode) {
+                        HorizontalDivider(color = Color(0xFF1F2937))
 
-                    Text(
-                        text = s.sideloadTitle,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = Color(0xFF60A5FA)
-                    )
+                        Text(
+                            text = s.sideloadTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = Color(0xFF60A5FA)
+                        )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onPickSideloadZip,
-                            enabled = !isBusy,
-                            modifier = Modifier.weight(1f)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = sideloadZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.sideloadPickZip,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (sideloadZipFile != null && !isBusy) {
-                            IconButton(onClick = onClearSideloadZip) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    contentDescription = s.clearBtn,
-                                    tint = Color(0xFFFCA5A5),
-                                    modifier = Modifier.size(18.dp)
+                            OutlinedButton(
+                                onClick = onPickSideloadZip,
+                                enabled = !isBusy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = sideloadZipFile?.let { "${it.name} (${formatBytes(it.size)})" } ?: s.sideloadPickZip,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            if (sideloadZipFile != null && !isBusy) {
+                                IconButton(onClick = onClearSideloadZip) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = s.clearBtn,
+                                        tint = Color(0xFFFCA5A5),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
-                    }
 
-                    Button(
-                        onClick = onStartSideload,
-                        enabled = adbReady && sideloadZipFile != null,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(s.sideloadFlashBtn, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-
-                    if (isSideloadMode) {
-                        OutlinedButton(
-                            onClick = onCancelTwrpSideload,
-                            enabled = adbReady,
+                        Button(
+                            onClick = onStartSideload,
+                            enabled = adbReady && sideloadZipFile != null,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(
-                                Icons.Default.Close,
-                                contentDescription = s.twrpCancelSideloadBtn,
-                                tint = Color(0xFFFCD34D),
-                                modifier = Modifier.size(16.dp)
-                            )
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = s.twrpCancelSideloadBtn,
-                                fontSize = 12.sp,
-                                color = Color(0xFFFCD34D),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Text(s.sideloadFlashBtn, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
+            }
             }
         }
     }

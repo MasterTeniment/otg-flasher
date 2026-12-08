@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.util.Base64
 import com.otgflashtool.app.usb.UsbBinding
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -40,8 +41,9 @@ class AdbProtocol(
         private const val MAX_DATA = 16384
         private const val MAX_RX_PACKET = 1024 * 1024
         private const val ANDROID_USBFS_MAX_CHUNK = 16384
-        private const val SAFE_WRTE_MAX_DATA = 4096
-        private const val SYNC_DATA_CHUNK = 16376
+        // Never land on a 512B/64B/4096B boundary: guarantees every A_WRTE terminates with a USB short packet
+        private const val SAFE_WRTE_MAX_DATA = 3800
+        private const val SYNC_DATA_CHUNK = 3792
     }
 
     private data class Packet(val cmd: Int, val arg0: Int, val arg1: Int, val payload: ByteArray)
@@ -61,6 +63,39 @@ class AdbProtocol(
         var sum = 0
         for (b in data) sum += (b.toInt() and 0xFF)
         return sum
+    }
+
+    private fun safeBulkChunkLen(requested: Int): Int {
+        val maxPkt = binding.epOut.maxPacketSize.coerceAtLeast(64)
+        return if (requested >= maxPkt && requested % maxPkt == 0) {
+            (requested - 8).coerceAtLeast(64)
+        } else {
+            requested
+        }
+    }
+
+    private fun resolveExactStreamSize(resolver: ContentResolver, uri: Uri, knownSize: Long): Long {
+        if (knownSize > 0L) return knownSize
+        val statLen = runCatching {
+            resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+        }.getOrDefault(0L)
+        if (statLen > 0L) return statLen
+        val afdLen = runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+        }.getOrDefault(0L)
+        if (afdLen > 0L) return afdLen
+        var counted = 0L
+        runCatching {
+            resolver.openInputStream(uri)?.use { input ->
+                val skipBuf = ByteArray(65536)
+                while (true) {
+                    val r = input.read(skipBuf)
+                    if (r <= 0) break
+                    counted += r.toLong()
+                }
+            }
+        }
+        return counted
     }
 
     private fun sendPacket(cmd: Int, arg0: Int, arg1: Int, payload: ByteArray = ByteArray(0)) {
@@ -102,8 +137,10 @@ class AdbProtocol(
         while (got < length && rxQueue.isNotEmpty()) {
             out[got++] = rxQueue.removeFirst()
         }
-        val readUnit = maxOf(binding.epIn.maxPacketSize, 16384)
+        val readUnit = maxOf(binding.epIn.maxPacketSize, 4096)
         val deadline = System.currentTimeMillis() + timeoutMs.toLong()
+        var consecutiveFastErrors = 0
+        var firstFastErrorAtMs = 0L
         while (got < length) {
             if (isCancelled()) {
                 rxQueue.clear()
@@ -113,19 +150,32 @@ class AdbProtocol(
             if (remaining <= 0) {
                 throw IllegalStateException("Timeout دریافت پاسخ ADB (-1)")
             }
-            val sliceTimeout = min(remaining, 4000)
+            val sliceTimeout = min(remaining, 5000)
             val tmp = ByteArray(readUnit)
+            val callStartMs = System.currentTimeMillis()
             val n = binding.connection.bulkTransfer(binding.epIn, tmp, tmp.size, sliceTimeout)
+            val callElapsedMs = System.currentTimeMillis() - callStartMs
             if (n < 0) {
                 if (isCancelled()) {
                     rxQueue.clear()
                     throw CancellationException("عملیات توسط کاربر لغو شد.")
+                }
+                if (callElapsedMs < 150L) {
+                    if (consecutiveFastErrors == 0) firstFastErrorAtMs = System.currentTimeMillis()
+                    consecutiveFastErrors++
+                    if (consecutiveFastErrors >= 12 && System.currentTimeMillis() - firstFastErrorAtMs < 2000L) {
+                        throw IllegalStateException("قطع یا قفل شدن فوری کانال USB حین انتظار پاسخ ADB ($n)")
+                    }
+                    runCatching { Thread.sleep(25) }
+                } else {
+                    consecutiveFastErrors = 0
                 }
                 if (System.currentTimeMillis() < deadline) {
                     continue
                 }
                 throw IllegalStateException("Timeout دریافت پاسخ ADB ($n)")
             }
+            consecutiveFastErrors = 0
             if (n == 0) continue
             val need = length - got
             val copy = min(n, need)
@@ -418,8 +468,9 @@ class AdbProtocol(
         }
 
         val syncIn = ArrayDeque<Byte>()
-        val wrteLimit = min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024)
-        val totalTarget = maxOf(fileSize, 1L)
+        val wrteLimit = safeBulkChunkLen(min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024))
+        val effectiveFileSize = resolveExactStreamSize(resolver, uri, fileSize)
+        val totalTarget = maxOf(effectiveFileSize, 1L)
         var ackedFileBytes = 0L
         var lastProgressBytes = -1L
         var lastProgressAtMs = 0L
@@ -437,8 +488,8 @@ class AdbProtocol(
 
         fun emitProgress(force: Boolean = false) {
             val now = System.currentTimeMillis()
-            val capped = min(ackedFileBytes, maxOf(fileSize, ackedFileBytes))
-            val denom = maxOf(fileSize, ackedFileBytes)
+            val capped = min(ackedFileBytes, maxOf(effectiveFileSize, ackedFileBytes))
+            val denom = maxOf(effectiveFileSize, ackedFileBytes)
             if (force ||
                 lastProgressBytes < 0L ||
                 capped - lastProgressBytes >= 65536L ||
@@ -455,7 +506,7 @@ class AdbProtocol(
             var remainingHeader = headerBytesCount.coerceIn(0, data.size)
             while (pos < data.size) {
                 if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
-                val len = min(wrteLimit, data.size - pos)
+                val len = safeBulkChunkLen(min(wrteLimit, data.size - pos))
                 val part = if (pos == 0 && len == data.size) data else data.copyOfRange(pos, pos + len)
                 try {
                     sendPacket(A_WRTE, localId, remoteId, part)
@@ -537,27 +588,31 @@ class AdbProtocol(
                 put(specBytes)
             }.array()
             sendSyncPayload(sendHdr)
+            onLog("درخواست ساخت فایل روی مقصد تایید شد (SEND OK) — ارسال بسته‌های داده...")
 
-            // 2. Stream file chunks aligned so (8B DATA header + SYNC_DATA_CHUNK) = exact multiple of SAFE_WRTE_MAX_DATA
-            val buf = ByteArray(SYNC_DATA_CHUNK)
+            // 2. Stream file chunks with non-512B-multiple lengths using BufferedInputStream (fast for SD Card / USB SAF)
+            val chunkCap = min(SYNC_DATA_CHUNK, (wrteLimit - 8).coerceAtLeast(1024))
+            val buf = ByteArray(chunkCap)
             var sentTotal = 0L
-            resolver.openInputStream(uri)?.use { input ->
-                while (true) {
-                    if (isCancelled()) {
-                        throw CancellationException("عملیات توسط کاربر لغو شد.")
-                    }
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    val dataPacket = ByteArray(8 + n)
-                    dataPacket[0] = 'D'.code.toByte()
-                    dataPacket[1] = 'A'.code.toByte()
-                    dataPacket[2] = 'T'.code.toByte()
-                    dataPacket[3] = 'A'.code.toByte()
-                    ByteBuffer.wrap(dataPacket, 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(n)
-                    System.arraycopy(buf, 0, dataPacket, 8, n)
+            resolver.openInputStream(uri)?.let { raw ->
+                BufferedInputStream(raw, 256 * 1024).use { input ->
+                    while (true) {
+                        if (isCancelled()) {
+                            throw CancellationException("عملیات توسط کاربر لغو شد.")
+                        }
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        val dataPacket = ByteArray(8 + n)
+                        dataPacket[0] = 'D'.code.toByte()
+                        dataPacket[1] = 'A'.code.toByte()
+                        dataPacket[2] = 'T'.code.toByte()
+                        dataPacket[3] = 'A'.code.toByte()
+                        ByteBuffer.wrap(dataPacket, 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(n)
+                        System.arraycopy(buf, 0, dataPacket, 8, n)
 
-                    sendSyncPayload(dataPacket, headerBytesCount = 8)
-                    sentTotal += n
+                        sendSyncPayload(dataPacket, headerBytesCount = 8)
+                        sentTotal += n
+                    }
                 }
             } ?: throw IllegalStateException("امکان باز کردن فایل محلی برای ارسال وجود ندارد.")
 
@@ -586,7 +641,7 @@ class AdbProtocol(
                     )
                 )
             }
-            onProgress(maxOf(fileSize, sentTotal), maxOf(fileSize, sentTotal))
+            onProgress(maxOf(effectiveFileSize, sentTotal), maxOf(effectiveFileSize, sentTotal))
             onLog("فایل با موفقیت در $remotePath ذخیره شد ($sentTotal بایت) ✅")
         } finally {
             if (remoteId != 0) {
@@ -595,10 +650,91 @@ class AdbProtocol(
         }
     }
 
+    private fun readZipCentralDirectoryEntryNames(
+        resolver: ContentResolver,
+        uri: Uri
+    ): List<String>? {
+        return runCatching {
+            resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                FileInputStream(pfd.fileDescriptor).use { fis ->
+                    val ch = fis.channel
+                    val totalSize = ch.size()
+                    if (totalSize < 22L) return@runCatching null
+                    val tailSize = min(totalSize, 65557L).toInt()
+                    val tailStart = totalSize - tailSize.toLong()
+                    val tailBuf = ByteBuffer.allocate(tailSize)
+                    ch.position(tailStart)
+                    while (tailBuf.hasRemaining()) {
+                        if (ch.read(tailBuf) <= 0) break
+                    }
+                    tailBuf.flip()
+                    val tailBytes = tailBuf.array()
+                    val limit = tailBuf.limit()
+
+                    var eocdRel = -1
+                    for (i in (limit - 22) downTo 0) {
+                        if (tailBytes[i] == 0x50.toByte() &&
+                            tailBytes[i + 1] == 0x4B.toByte() &&
+                            tailBytes[i + 2] == 0x05.toByte() &&
+                            tailBytes[i + 3] == 0x06.toByte()
+                        ) {
+                            val commentLen = ((tailBytes[i + 20].toInt() and 0xFF) or
+                                ((tailBytes[i + 21].toInt() and 0xFF) shl 8))
+                            if (i + 22 + commentLen == limit) {
+                                eocdRel = i
+                                break
+                            }
+                        }
+                    }
+                    if (eocdRel < 0) return@runCatching null
+
+                    val eocd = ByteBuffer.wrap(tailBytes, eocdRel, 22).order(ByteOrder.LITTLE_ENDIAN)
+                    val cdSizeUnsigned = eocd.getInt(12).toLong() and 0xFFFFFFFFL
+                    val cdOffsetUnsigned = eocd.getInt(16).toLong() and 0xFFFFFFFFL
+                    // ZIP64 or unreasonably large Central Directory -> let ZipInputStream handle
+                    if (cdSizeUnsigned == 0xFFFFFFFFL ||
+                        cdOffsetUnsigned == 0xFFFFFFFFL ||
+                        cdSizeUnsigned <= 0L ||
+                        cdSizeUnsigned > 16L * 1024L * 1024L ||
+                        cdOffsetUnsigned + cdSizeUnsigned > totalSize
+                    ) {
+                        return@runCatching null
+                    }
+
+                    val cdBytes = ByteArray(cdSizeUnsigned.toInt())
+                    val cdBuf = ByteBuffer.wrap(cdBytes)
+                    ch.position(cdOffsetUnsigned)
+                    while (cdBuf.hasRemaining()) {
+                        if (ch.read(cdBuf) <= 0) break
+                    }
+                    if (cdBuf.hasRemaining()) return@runCatching null
+
+                    val names = mutableListOf<String>()
+                    var p = 0
+                    val cdView = ByteBuffer.wrap(cdBytes).order(ByteOrder.LITTLE_ENDIAN)
+                    while (p + 46 <= cdBytes.size) {
+                        if (cdView.getInt(p) != 0x02014B50) break
+                        val nameLen = cdView.getShort(p + 28).toInt() and 0xFFFF
+                        val extraLen = cdView.getShort(p + 30).toInt() and 0xFFFF
+                        val commentLen = cdView.getShort(p + 32).toInt() and 0xFFFF
+                        val nextPos = p + 46 + nameLen + extraLen + commentLen
+                        if (nextPos > cdBytes.size) break
+                        if (nameLen > 0) {
+                            names.add(String(cdBytes, p + 46, nameLen, Charsets.UTF_8))
+                        }
+                        p = nextPos
+                    }
+                    if (names.isEmpty()) null else names
+                }
+            }
+        }.getOrNull()
+    }
+
     /**
      * Verifies before USB transfer/sideload that the selected file is a real Android flashable
      * package (`META-INF/com/google/android/update-binary` or `anykernel.sh`), rather than a raw
      * `.img` or a plain archive containing an `.img` (which causes TWRP `Invalid zip file format!`).
+     * Uses O(1) Central Directory lookup first so multi-GB ROMs on SD Cards / USB Flash verify instantly.
      */
     private fun validateRecoveryFlashablePackage(
         resolver: ContentResolver,
@@ -618,24 +754,42 @@ class AdbProtocol(
 
         var hasUpdater = false
         val imageEntries = mutableListOf<String>()
-        runCatching {
-            resolver.openInputStream(uri)?.use { raw ->
-                ZipInputStream(raw.buffered()).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        val normalized = entry.name.replace('\\', '/').trimStart('/')
-                        if (normalized.equals("META-INF/com/google/android/update-binary", ignoreCase = true) ||
-                            normalized.endsWith("/anykernel.sh", ignoreCase = true) ||
-                            normalized.equals("anykernel.sh", ignoreCase = true)
-                        ) {
-                            hasUpdater = true
-                            break
+
+        val cdNames = readZipCentralDirectoryEntryNames(resolver, uri)
+        if (cdNames != null) {
+            for (rawName in cdNames) {
+                val normalized = rawName.replace('\\', '/').trimStart('/')
+                if (normalized.equals("META-INF/com/google/android/update-binary", ignoreCase = true) ||
+                    normalized.endsWith("/anykernel.sh", ignoreCase = true) ||
+                    normalized.equals("anykernel.sh", ignoreCase = true)
+                ) {
+                    hasUpdater = true
+                    break
+                }
+                if (normalized.endsWith(".img", ignoreCase = true) && imageEntries.size < 3) {
+                    imageEntries.add(normalized)
+                }
+            }
+        } else {
+            runCatching {
+                resolver.openInputStream(uri)?.use { raw ->
+                    ZipInputStream(raw.buffered(65536)).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            val normalized = entry.name.replace('\\', '/').trimStart('/')
+                            if (normalized.equals("META-INF/com/google/android/update-binary", ignoreCase = true) ||
+                                normalized.endsWith("/anykernel.sh", ignoreCase = true) ||
+                                normalized.equals("anykernel.sh", ignoreCase = true)
+                            ) {
+                                hasUpdater = true
+                                break
+                            }
+                            if (normalized.endsWith(".img", ignoreCase = true) && imageEntries.size < 3) {
+                                imageEntries.add(normalized)
+                            }
+                            zis.closeEntry()
+                            entry = zis.nextEntry
                         }
-                        if (normalized.endsWith(".img", ignoreCase = true) && imageEntries.size < 3) {
-                            imageEntries.add(normalized)
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
                     }
                 }
             }
@@ -750,26 +904,39 @@ class AdbProtocol(
         isCancelled: () -> Boolean = { false }
     ): String {
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+        val effectiveSize = resolveExactStreamSize(resolver, uri, fileSize)
         validateRecoveryFlashablePackage(resolver, uri, fileName, onLog)
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
         val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "otg_flash.zip" }
-        val targetPath = runCatching {
-            val checkSd = shell(
+        val needKb = (effectiveSize / 1024L) + 24L * 1024L
+
+        val tmpFreeKb = runCatching {
+            shell("df -k /tmp 2>/dev/null | awk 'NR==2{print \$4}'", timeoutMs = 5000).trim().toLongOrNull() ?: 0L
+        }.getOrDefault(0L)
+        val sdWritable = runCatching {
+            shell(
                 "if [ -d /sdcard ] && (mkdir -p /sdcard/OTG_Flash 2>/dev/null || [ -d /sdcard/OTG_Flash ]) && (touch /sdcard/OTG_Flash/.wtest 2>/dev/null && rm -f /sdcard/OTG_Flash/.wtest 2>/dev/null); then echo OK; fi",
                 timeoutMs = 8000
-            )
-            if (checkSd.contains("OK")) "/sdcard/OTG_Flash/$safeName" else "/tmp/$safeName"
-        }.getOrDefault("/tmp/$safeName")
+            ).contains("OK")
+        }.getOrDefault(false)
+
+        // Prefer /tmp RAM tmpfs when enough free RAM exists (fastest & avoids encrypted /data or FUSE stalls)
+        val targetPath = when {
+            effectiveSize > 0L && tmpFreeKb >= needKb -> "/tmp/$safeName"
+            sdWritable -> "/sdcard/OTG_Flash/$safeName"
+            else -> "/tmp/$safeName"
+        }
+        onLog("مسیر انتقال انتخاب‌شده در ریکاوری: $targetPath (tmpFree=${tmpFreeKb / 1024} MB)")
 
         try {
-            pushUri(resolver, uri, targetPath, fileSize, onLog, onProgress, isCancelled = isCancelled)
+            pushUri(resolver, uri, targetPath, effectiveSize, onLog, onProgress, isCancelled = isCancelled)
         } catch (ce: CancellationException) {
             runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
             throw ce
         } catch (e: Exception) {
             if (e.message?.contains("Timeout") == true) {
                 throw IllegalStateException(
-                    "${e.message}\n• اگر پورت USB یا حافظه /sdcard در ریکاوری قفل شد، در ریکاوری وارد Advanced → ADB Sideload شوید و از دکمه «ADB Sideload» همین بخش استفاده کنید."
+                    "${e.message}\n• اگر پورت USB یا حافظه ریکاوری پاسخ نداد، در ریکاوری وارد Advanced → ADB Sideload شوید و از دکمه «ADB Sideload» همین بخش استفاده کنید."
                 )
             }
             throw e
@@ -778,10 +945,19 @@ class AdbProtocol(
             runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
             throw CancellationException("نصب در TWRP پیش از اجرا توسط کاربر لغو شد.")
         }
-        onLog("اجرای نصب خودکار در ریکاوری کاستوم: twrp install $targetPath ...")
-        val out = shell("twrp install \"$targetPath\" 2>&1 || (which openrecoveryscript >/dev/null 2>&1 && echo 'install $targetPath' > /cache/recovery/openrecoveryscript && echo 'ORS_WRITTEN')", timeoutMs = 180000)
-        onLog(out.ifBlank { "فرمان نصب در TWRP پایان یافت." })
-        return out
+        try {
+            onLog("اجرای نصب خودکار در ریکاوری کاستوم: twrp install $targetPath ...")
+            val out = shell(
+                "twrp install \"$targetPath\" 2>&1 || (which openrecoveryscript >/dev/null 2>&1 && echo 'install $targetPath' > /cache/recovery/openrecoveryscript && echo 'ORS_WRITTEN')",
+                timeoutMs = 180000
+            )
+            onLog(out.ifBlank { "فرمان نصب در TWRP پایان یافت." })
+            return out
+        } finally {
+            if (targetPath.startsWith("/tmp/")) {
+                runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
+            }
+        }
     }
 
     fun installApk(
@@ -825,7 +1001,8 @@ class AdbProtocol(
         onProgress: (sent: Long, total: Long) -> Unit,
         isCancelled: () -> Boolean = { false }
     ) = synchronized(usbIoLock) {
-        require(fileSize > 0L) { "حجم فایل زیپ نامعتبر است." }
+        val effectiveSize = resolveExactStreamSize(resolver, uri, fileSize)
+        require(effectiveSize > 0L) { "حجم فایل زیپ نامعتبر است ($effectiveSize)." }
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
         if (adbMode == "recovery") {
             throw IllegalStateException(
@@ -837,10 +1014,10 @@ class AdbProtocol(
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
 
         val blockSize = 65536
-        val wrteLimit = min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024)
+        val wrteLimit = safeBulkChunkLen(min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024))
         val localId = localIdCounter++
-        onLog("شروع ADB Sideload (sideload-host:$fileSize:$blockSize · wrte=${wrteLimit}B · maxdata=$remoteMaxData)...")
-        sendPacket(A_OPEN, localId, 0, "sideload-host:$fileSize:$blockSize\u0000".toByteArray(Charsets.US_ASCII))
+        onLog("شروع ADB Sideload (sideload-host:$effectiveSize:$blockSize · wrte=${wrteLimit}B · maxdata=$remoteMaxData)...")
+        sendPacket(A_OPEN, localId, 0, "sideload-host:$effectiveSize:$blockSize\u0000".toByteArray(Charsets.US_ASCII))
 
         var openResp = readPacket(30000, isCancelled)
         while (openResp.arg1 != localId) {
@@ -849,9 +1026,9 @@ class AdbProtocol(
 
         if (openResp.cmd == A_CLSE) {
             runCatching { sendPacket(A_CLSE, localId, openResp.arg0) }
-            onLog("حالت sideload-host پشتیبانی نشد — تلاش با حالت کلاسیک sideload:$fileSize...")
+            onLog("حالت sideload-host پشتیبانی نشد — تلاش با حالت کلاسیک sideload:$effectiveSize...")
             val legacyId = localIdCounter++
-            sendPacket(A_OPEN, legacyId, 0, "sideload:$fileSize\u0000".toByteArray(Charsets.US_ASCII))
+            sendPacket(A_OPEN, legacyId, 0, "sideload:$effectiveSize\u0000".toByteArray(Charsets.US_ASCII))
             var legResp = readPacket(20000, isCancelled)
             while (legResp.arg1 != legacyId) {
                 legResp = readPacket(20000, isCancelled)
@@ -864,20 +1041,23 @@ class AdbProtocol(
             }
             val remoteId = legResp.arg0
             try {
-                resolver.openInputStream(uri)?.use { input ->
-                    val buf = ByteArray(wrteLimit)
-                    var sentTotal = 0L
-                    while (sentTotal < fileSize) {
-                        if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        val chunk = if (n == buf.size) buf else buf.copyOf(n)
-                        sendPacket(A_WRTE, legacyId, remoteId, chunk)
-                        var ack = readPacket(60000, isCancelled)
-                        while (ack.arg1 != legacyId) ack = readPacket(60000, isCancelled)
-                        if (ack.cmd == A_CLSE) break
-                        sentTotal += n
-                        onProgress(min(sentTotal, fileSize), fileSize)
+                resolver.openInputStream(uri)?.let { raw ->
+                    BufferedInputStream(raw, 256 * 1024).use { input ->
+                        val buf = ByteArray(wrteLimit)
+                        var sentTotal = 0L
+                        while (sentTotal < effectiveSize) {
+                            if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+                            val wantNow = safeBulkChunkLen(min(buf.size.toLong(), effectiveSize - sentTotal).toInt())
+                            val n = input.read(buf, 0, wantNow)
+                            if (n <= 0) break
+                            val chunk = if (n == buf.size) buf else buf.copyOf(n)
+                            sendPacket(A_WRTE, legacyId, remoteId, chunk)
+                            var ack = readPacket(60000, isCancelled)
+                            while (ack.arg1 != legacyId) ack = readPacket(60000, isCancelled)
+                            if (ack.cmd == A_CLSE) break
+                            sentTotal += n
+                            onProgress(min(sentTotal, effectiveSize), effectiveSize)
+                        }
                     }
                 } ?: throw IllegalStateException("امکان خواندن فایل زیپ وجود ندارد.")
                 onLog("ارسال فایل ADB Sideload (حالت کلاسیک) کامل شد.")
@@ -944,6 +1124,15 @@ class AdbProtocol(
 
         val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
         val buf = ByteArray(blockSize)
+        var loggedFirstBlock = false
+        var seqStream: BufferedInputStream? = null
+        var seqPos = 0L
+
+        fun closeSeqStream() {
+            runCatching { seqStream?.close() }
+            seqStream = null
+            seqPos = 0L
+        }
 
         try {
             var fis = pfd?.let { FileInputStream(it.fileDescriptor) }
@@ -963,7 +1152,7 @@ class AdbProtocol(
                     val msg = nextControlMessage()
                     if (msg == "DONEDONE") {
                         runCatching { sendPacket(A_CLSE, localId, remoteId) }
-                        onProgress(fileSize, fileSize)
+                        onProgress(effectiveSize, effectiveSize)
                         onLog("ADB Sideload با موفقیت روی ریکاورى تمام شد (DONEDONE).")
                         return@synchronized
                     }
@@ -974,7 +1163,7 @@ class AdbProtocol(
                     val blockIdx = msg.toLongOrNull()
                         ?: throw IllegalStateException("پیام نامعتبر از Sideload ریکاوری: $msg")
                     val offset = blockIdx * blockSize.toLong()
-                    val want = min(blockSize.toLong(), maxOf(0L, fileSize - offset)).toInt()
+                    val want = min(blockSize.toLong(), maxOf(0L, effectiveSize - offset)).toInt()
                     var payload: ByteArray? = null
                     if (channelSeekable && fis != null && channel != null) {
                         val seekRead = runCatching {
@@ -985,7 +1174,11 @@ class AdbProtocol(
                                 if (r <= 0) break
                                 readTotal += r
                             }
-                            if (readTotal == buf.size) buf.copyOf() else buf.copyOf(readTotal)
+                            if (readTotal == want) {
+                                if (readTotal == buf.size) buf.copyOf() else buf.copyOf(readTotal)
+                            } else {
+                                null
+                            }
                         }.getOrNull()
                         if (seekRead != null) {
                             payload = seekRead
@@ -994,25 +1187,42 @@ class AdbProtocol(
                         }
                     }
                     if (payload == null) {
-                        payload = resolver.openInputStream(uri)?.use { stream ->
-                            var skipped = 0L
-                            while (skipped < offset) {
-                                val s = stream.skip(offset - skipped)
-                                if (s <= 0) {
-                                    if (stream.read() == -1) break
-                                    skipped++
-                                } else {
-                                    skipped += s
-                                }
+                        // Persistent sequential stream cursor for non-seekable SD Card / USB Flash URIs
+                        if (seqStream == null || offset < seqPos) {
+                            closeSeqStream()
+                            val raw = resolver.openInputStream(uri)
+                                ?: throw IllegalStateException("امکان باز کردن فایل زیپ برای بلاک $blockIdx وجود ندارد.")
+                            seqStream = BufferedInputStream(raw, 256 * 1024)
+                            seqPos = 0L
+                        }
+                        val activeSeq = seqStream!!
+                        while (seqPos < offset) {
+                            if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+                            val step = offset - seqPos
+                            val s = activeSeq.skip(step)
+                            if (s <= 0) {
+                                if (activeSeq.read() == -1) break
+                                seqPos++
+                            } else {
+                                seqPos += s
                             }
-                            var readTotal = 0
-                            while (readTotal < want) {
-                                val r = stream.read(buf, readTotal, want - readTotal)
-                                if (r <= 0) break
-                                readTotal += r
-                            }
-                            buf.copyOf(readTotal)
-                        } ?: throw IllegalStateException("خطا در خواندن بلاک $blockIdx از فایل زیپ.")
+                        }
+                        var readTotal = 0
+                        while (readTotal < want) {
+                            val r = activeSeq.read(buf, readTotal, want - readTotal)
+                            if (r <= 0) break
+                            readTotal += r
+                        }
+                        seqPos += readTotal.toLong()
+                        if (readTotal != want) {
+                            throw IllegalStateException("خواندن بلاک $blockIdx ناقص بود ($readTotal از $want بایت — ارتباط کارت حافظه/فلش را بررسی کنید).")
+                        }
+                        payload = buf.copyOf(readTotal)
+                    }
+
+                    if (!loggedFirstBlock) {
+                        loggedFirstBlock = true
+                        onLog("اولین درخواست بلاک ریکاوری (#$blockIdx · ${payload.size}B) دریافت شد — شروع ارسال...")
                     }
 
                     var pos = 0
@@ -1020,7 +1230,7 @@ class AdbProtocol(
                     var lastSideloadReportAt = 0L
                     while (pos < payload.size) {
                         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
-                        val partLen = min(wrteLimit, payload.size - pos)
+                        val partLen = safeBulkChunkLen(min(wrteLimit, payload.size - pos))
                         val part = if (pos == 0 && partLen == payload.size) payload else payload.copyOfRange(pos, pos + partLen)
                         sendPacket(A_WRTE, localId, remoteId, part)
                         waitForOkayAndQueueWrte()
@@ -1028,16 +1238,17 @@ class AdbProtocol(
                         val now = System.currentTimeMillis()
                         if (now - lastSideloadReportAt >= 120L || pos == payload.size) {
                             lastSideloadReportAt = now
-                            onProgress(min(fileSize, blockStartBytes + pos.toLong()), fileSize)
+                            onProgress(min(effectiveSize, blockStartBytes + pos.toLong()), effectiveSize)
                         }
                     }
-                    sentBlocksBytes = min(fileSize, blockStartBytes + payload.size.toLong())
-                    onProgress(sentBlocksBytes, fileSize)
+                    sentBlocksBytes = min(effectiveSize, blockStartBytes + payload.size.toLong())
+                    onProgress(sentBlocksBytes, effectiveSize)
                 }
             } catch (ce: CancellationException) {
                 runCatching { sendPacket(A_CLSE, localId, remoteId) }
                 throw ce
             } finally {
+                closeSeqStream()
                 runCatching { fis?.close() }
             }
         } finally {

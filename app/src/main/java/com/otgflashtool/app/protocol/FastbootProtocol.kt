@@ -226,6 +226,30 @@ class FastbootProtocol(private val binding: UsbBinding) {
         onLog("بررسی هدر ایمیج ($fileName): $detectedFormat ✅")
     }
 
+    private fun resolveExactStreamSize(resolver: ContentResolver, uri: Uri, knownSize: Long): Long {
+        if (knownSize > 0L) return knownSize
+        val statLen = runCatching {
+            resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+        }.getOrDefault(0L)
+        if (statLen > 0L) return statLen
+        val afdLen = runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+        }.getOrDefault(0L)
+        if (afdLen > 0L) return afdLen
+        var counted = 0L
+        runCatching {
+            resolver.openInputStream(uri)?.use { input ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val r = input.read(buf)
+                    if (r <= 0) break
+                    counted += r.toLong()
+                }
+            }
+        }
+        return counted
+    }
+
     fun flashUri(
         resolver: ContentResolver,
         partition: String,
@@ -239,7 +263,9 @@ class FastbootProtocol(private val binding: UsbBinding) {
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
         validateImageForFastboot(resolver, uri, fileName, onLog)
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
-        val hexSize = "%08x".format(Locale.US, fileSize)
+        val effectiveSize = resolveExactStreamSize(resolver, uri, fileSize)
+        require(effectiveSize > 0L) { "حجم فایل ایمیج برای Fastboot نامعتبر است ($effectiveSize)." }
+        val hexSize = "%08x".format(Locale.US, effectiveSize)
         onLog("fastboot > download:$hexSize")
         val dlResp = sendCommand("download:$hexSize")
         if (dlResp.status != "DATA") {
@@ -250,22 +276,27 @@ class FastbootProtocol(private val binding: UsbBinding) {
             val input = BufferedInputStream(rawIn, 256 * 1024)
             val buf = ByteArray(16384) // Safe Android USBFS max buffer size (16 KiB)
             var sentTotal = 0L
-            while (sentTotal < fileSize) {
+            while (sentTotal < effectiveSize) {
                 if (isCancelled()) {
                     onLog("لغو ایمن انتقال Fastboot پیش از شروع دستور flash:$partition — حافظه گوشی تغییر نکرد ✅")
                     throw CancellationException("عملیات توسط کاربر لغو شد.")
                 }
-                val want = min(buf.size.toLong(), fileSize - sentTotal).toInt()
+                val want = min(buf.size.toLong(), effectiveSize - sentTotal).toInt()
                 val read = input.read(buf, 0, want)
                 if (read <= 0) break
                 var offset = 0
                 while (offset < read) {
-                    val written = binding.connection.bulkTransfer(binding.epOut, buf, offset, read - offset, 15000)
+                    val remain = read - offset
+                    val written = if (offset == 0) {
+                        binding.connection.bulkTransfer(binding.epOut, buf, remain, 15000)
+                    } else {
+                        binding.connection.bulkTransfer(binding.epOut, buf, offset, remain, 15000)
+                    }
                     if (written <= 0) throw IllegalStateException("خطای ارسال داده Fastboot ($written)")
                     offset += written
                     sentTotal += written
                 }
-                onProgress(sentTotal, fileSize)
+                onProgress(sentTotal, effectiveSize)
             }
         } ?: throw IllegalStateException("امکان باز کردن فایل ایمیج وجود ندارد.")
 

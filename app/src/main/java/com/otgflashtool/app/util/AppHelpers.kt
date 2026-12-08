@@ -91,12 +91,26 @@ object SafTreeBrowser {
     fun listFirmwareFiles(
         resolver: ContentResolver,
         treeUri: Uri,
-        maxDepth: Int = 2,
-        maxResults: Int = 180
+        maxDepth: Int = 4,
+        maxResults: Int = 250
     ): List<SafTreeFileEntry> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return emptyList()
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val results = mutableListOf<SafTreeFileEntry>()
+        val skippedDirs = setOf(
+            "android", "lost.dir", "system volume information", "\$recycle.bin", "trash"
+        )
+
+        fun resolveFallbackSize(docUri: Uri, reportedSize: Long): Long {
+            if (reportedSize > 0L) return reportedSize
+            val afdLen = runCatching {
+                resolver.openAssetFileDescriptor(docUri, "r")?.use { it.length } ?: 0L
+            }.getOrDefault(0L)
+            if (afdLen > 0L) return afdLen
+            return runCatching {
+                resolver.openFileDescriptor(docUri, "r")?.use { it.statSize } ?: 0L
+            }.getOrDefault(0L)
+        }
 
         fun walk(parentDocId: String, prefix: String, depth: Int) {
             if (depth > maxDepth || results.size >= maxResults) return
@@ -123,7 +137,7 @@ object SafTreeBrowser {
                         val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            if (depth < maxDepth) {
+                            if (depth < maxDepth && name.lowercase(Locale.US) !in skippedDirs) {
                                 val nextPrefix = if (prefix.isEmpty()) name else "$prefix/$name"
                                 subDirs.add(docId to nextPrefix)
                             }
@@ -132,12 +146,13 @@ object SafTreeBrowser {
                             if (ALLOWED_EXTENSIONS.any { lower.endsWith(it) }) {
                                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                                 val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                                val finalSize = resolveFallbackSize(docUri, size)
                                 results.add(
                                     SafTreeFileEntry(
                                         uri = docUri,
                                         name = name,
                                         relativePath = relPath,
-                                        size = maxOf(0L, size),
+                                        size = maxOf(0L, finalSize),
                                         detectedSlot = detectSlotHint(name),
                                         isHomeCsc = lower.startsWith("home_csc")
                                     )
