@@ -311,23 +311,23 @@ object AppStrings {
         override val usbReadyDefault = "آماده اتصال — سر OTG به گوشی مبدا و سر کابل شارژر به گوشی مقصد وصل شود"
         override val usbNoDevice = "دستگاهی روی پورت OTG یافت نشد — جهت کابل OTG را بررسی کنید"
         override val usbNoHostWarning = "هشدار: این گوشی میزبان ویژگی سخت‌افزاری USB OTG Host را گزارش نکرده است"
-        override val usbDevicesFound = { n -> "$n دستگاه خارجی USB شناسایی شد — برای اتصال لمس کنید" }
+        override val usbDevicesFound: (Int) -> String = { n -> "$n دستگاه خارجی USB شناسایی شد — برای اتصال لمس کنید" }
         override val usbDisconnect = "قطع"
         override val usbScanConnect = "اسکن و اتصال"
         override val usbConnect = "اتصال"
-        override val usbDetectedProto = { p -> "پروتکل تشخیص‌داده‌شده: \u2066$p\u2069" }
-        override val usbDriverLabel = { d -> "درایور داخلی: \u2066$d\u2069" }
+        override val usbDetectedProto: (String) -> String = { p -> "پروتکل تشخیص‌داده‌شده: \u2066$p\u2069" }
+        override val usbDriverLabel: (String) -> String = { d -> "درایور داخلی: \u2066$d\u2069" }
         override val usbConnecting = "در حال اتصال و تشخیص خودکار پروتکل..."
         override val usbDisconnectedMsg = "اتصال قطع شد"
         override val usbPermDenied = "مجوز دسترسی به پورت USB رد شد"
-        override val usbMassStorageStatus = { d -> "فلش مموری USB ($d) شناسایی شد — کابل OTG سالم است ✅. درایور usb-storage برای دسترسی SAF فعال است؛ از دکمه «مرور فلش USB» فایل رام یا ZIP را انتخاب کنید." }
+        override val usbMassStorageStatus: (String) -> String = { d -> "فلش مموری USB ($d) شناسایی شد — کابل OTG سالم است ✅. درایور usb-storage برای دسترسی SAF فعال است؛ از دکمه «مرور فلش USB» فایل رام یا ZIP را انتخاب کنید." }
         override val usbBrowseFlashBtn = "مرور فلش USB / پوشه (SAF)"
         override val safBrowserTitle = "مرورگر فایل‌های فلش USB و پوشه رام (SAF)"
         override val safBrowserDesc = "فایل‌های رام، بوت، ریکاوری و ZIP داخل فلش مموری USB یا پوشه انتخاب‌شده را مستقیماً برای فلش بارگذاری کنید:"
         override val safBrowserEmpty = "هیچ فایل قابل فلشی (.tar، .tar.md5، .zip، .apk، .img، .pit) در این مسیر پیدا نشد."
-        override val safBrowserAutoFillSamBtn = { n -> "بارگذاری خودکار $n فایل رام سامسونگ (BL/AP/CP/CSC)" }
-        override val safBrowserAutoFillDone = { n -> "$n اسلات رام سامسونگ به‌صورت خودکار بارگذاری شد ✅" }
-        override val safBrowserLoadSlotDone = { name, slot -> "فایل $name در بخش $slot بارگذاری شد ✅" }
+        override val safBrowserAutoFillSamBtn: (Int) -> String = { n -> "بارگذاری خودکار $n فایل رام سامسونگ (BL/AP/CP/CSC)" }
+        override val safBrowserAutoFillDone: (Int) -> String = { n -> "$n اسلات رام سامسونگ به‌صورت خودکار بارگذاری شد ✅" }
+        override val safBrowserLoadSlotDone: (String, String) -> String = { name, slot -> "فایل $name در بخش $slot بارگذاری شد ✅" }
         override val safBrowserPickAnotherBtn = "انتخاب پوشه / فلش دیگر"
         override val processing = "در حال پردازش..."
         override val cancelBtn = "لغو"
@@ -338,7 +338,7 @@ object AppStrings {
         override val wirelessIpLabel = "آدرس IP"
         override val wirelessPortLabel = "پورت TCP"
         override val wirelessConnectBtn = "اتصال بی‌سیم"
-        override val wirelessConnectedMsg = { ep -> "Download Mode بی‌سیم متصل شد ($ep)" }
+        override val wirelessConnectedMsg: (String) -> String = { ep -> "Download Mode بی‌سیم متصل شد ($ep)" }
         override val wirelessConnectingMsg = "در حال اتصال بی‌سیم به Download Mode..."
         override val slotsTitle = "اسلات‌های رام ۵ فایله (Download Mode)"
         override val slotsDesc = "فایل‌های محلی خود (.tar، .tar.md5 یا .lz4) را از حافظه انتخاب کنید. پشتیبانی از پروتکل‌های v2، v3، بسته پرسرعت 1MB، ساعت هوشمند بی‌سیم و هاب USB چنددستگاهی."
@@ -377,7 +377,7 @@ object AppStrings {
         override val abSlotBLabel = "اسلات B"
         override val abBothLabel = "هر دو (A+B)"
         override val inspectPartitionsBtn = "اسکن و انتخاب پارتیشن‌ها"
-        override val partitionsSelectedTitle = { sel, total -> "پارتیشن‌های انتخاب‌شده برای فلش ($sel از $total)" }
+        override val partitionsSelectedTitle: (Int, Int) -> String = { sel, total -> "پارتیشن‌های انتخاب‌شده برای فلش ($sel از $total)" }
         override val rebootDeviceBtn = "ریبوت سیستم"
         override val redownloadBtn = "دانلود مجدد"
         override val shutdownBtn = "خاموش کردن"
@@ -386,21 +386,21 @@ object AppStrings {
         override val flashDangerConfirmBtn = "تایید و شروع فلش"
         override val readPitBtn = "خواندن PIT"
         override val startFlashBtn = "شروع فلش"
-        override val startFlashMultiBtn = { n -> "شروع فلش ($n)" }
-        override val flashAllUsbBtn = { n -> "فلش هم‌زمان همه $n دستگاه USB (هاب)" }
+        override val startFlashMultiBtn: (Int) -> String = { n -> "شروع فلش ($n)" }
+        override val flashAllUsbBtn: (Int) -> String = { n -> "فلش هم‌زمان همه $n دستگاه USB (هاب)" }
         override val multiTargetStatusTitle = "وضعیت فلش هم‌زمان چند دستگاه (USB Hub)"
-        override val pitTableTitle = { n -> "جدول پارتیشن PIT گوشی مقصد ($n پارتیشن)" }
+        override val pitTableTitle: (Int) -> String = { n -> "جدول پارتیشن PIT گوشی مقصد ($n پارتیشن)" }
         override val flashPassMsg = "PASS! همه فایل‌ها با موفقیت فلش شدند"
         override val notifFlashTitle = "فلش USB OTG"
         override val notifFlashKeepConnected = "کابل OTG را تا پایان عملیات جدا نکنید"
-        override val notifFastbootTitle = { p -> "فلش Fastboot ($p)" }
+        override val notifFastbootTitle: (String) -> String = { p -> "فلش Fastboot ($p)" }
         override val adbCardTitle = "کنترل ADB (انتقال به دانلود مود و Shell)"
-        override val adbModeBadge = { m -> "حالت فعال ADB: $m" }
+        override val adbModeBadge: (String) -> String = { m -> "حالت فعال ADB: $m" }
         override val adbSideloadModeHint = "گوشی اکنون در حالت «ADB Sideload» است؛ در این حالت Shell و Reboot غیرفعال هستند و فقط ارسال فایل ZIP Sideload پذیرفته می‌شود."
         override val adbCmdLabel = "دستور ADB Shell"
         override val adbRunShellBtn = "اجرای دستور Shell"
         override val adbEmptyOutput = "(خروجی خالی)"
-        override val adbRebootSent = { t -> "دستور انتقال به $t ارسال شد" }
+        override val adbRebootSent: (String) -> String = { t -> "دستور انتقال به $t ارسال شد" }
         override val adbRestartBtn = "ریبوت سیستم"
         override val adbEdlBtn = "EDL (9008)"
         override val adbSafeModeBtn = "حالت امن"
@@ -411,7 +411,7 @@ object AppStrings {
         override val twrpSideloadActiveNotice = "⚠️ گوشی اکنون در حالت ADB Sideload است؛ دکمه‌های نصب مستقیم TWRP و ADB Push تا زمان زدن Cancel Sideload روی گوشی غیرفعال هستند. می‌توانید فایل را از کارت «ADB Sideload» در پایین بفرستید."
         override val twrpPickZipBtn = "انتخاب فایل فلش‌شدنی (.zip / Magisk .apk)"
         override val twrpDirectFlashBtn = "ارسال و نصب مستقیم در TWRP"
-        override val twrpFlashDone = { name -> "فایل $name به ریکاوری منتقل و فرمان نصب اجرا شد ✅" }
+        override val twrpFlashDone: (String) -> String = { name -> "فایل $name به ریکاوری منتقل و فرمان نصب اجرا شد ✅" }
         override val twrpStartSideloadBtn = "ورود خودکار به Sideload"
         override val twrpCancelSideloadBtn = "لغو حالت Sideload"
         override val twrpCancelSideloadDone = "درخواست خروج از حالت Sideload به ریکاوری ارسال شد"
@@ -421,18 +421,18 @@ object AppStrings {
         override val adbPushPathLabel = "مسیر ذخیره در گوشی مقصد"
         override val adbPushPickBtn = "انتخاب فایل از گوشی مبدا"
         override val adbPushSendBtn = "ارسال فایل (ADB Push)"
-        override val adbPushDone = { path -> "فایل با موفقیت به $path منتقل شد ✅" }
+        override val adbPushDone: (String) -> String = { path -> "فایل با موفقیت به $path منتقل شد ✅" }
         override val adbInstallApkBtn = "نصب مستقیم APK روی گوشی مقصد (pm install)"
-        override val adbInstallApkDone = { name -> "بسته $name روی گوشی مقصد نصب شد ✅" }
+        override val adbInstallApkDone: (String) -> String = { name -> "بسته $name روی گوشی مقصد نصب شد ✅" }
         override val recoveryBackupCardTitle = "بکاپ و بازگردانی پارتیشن ریکاوری (Recovery Backup / Restore)"
         override val recoveryBackupCardDesc = "بکاپ گرفتن از ریکاوری فعلی گوشی مقصد (.img) و ذخیره روی گوشی مبدا در حالت ریکاوری کاستوم (TWRP) یا ADB روت‌شده، و بازگردانی (Restore) ایمیج ریکاوری از طریق ADB یا Fastboot."
         override val recoveryBackupStartBtn = "گرفتن بکاپ از ریکاوری (.img)"
-        override val recoveryBackupDoneMsg = { name -> "بکاپ ریکاوری با موفقیت در $name ذخیره شد ✅" }
+        override val recoveryBackupDoneMsg: (String) -> String = { name -> "بکاپ ریکاوری با موفقیت در $name ذخیره شد ✅" }
         override val recoveryRestorePickBtn = "انتخاب فایل بکاپ ریکاوری (.img)"
         override val recoveryRestoreStartBtn = "بازگردانی ریکاوری (Restore)"
-        override val recoveryRestoreDoneMsg = { name -> "فایل $name با موفقیت روی پارتیشن ریکاوری بازگردانی شد ✅" }
+        override val recoveryRestoreDoneMsg: (String) -> String = { name -> "فایل $name با موفقیت روی پارتیشن ریکاوری بازگردانی شد ✅" }
         override val recoveryRestoreConfirmTitle = "تایید بازگردانی پارتیشن ریکاوری"
-        override val recoveryRestoreConfirmBody = { name ->
+        override val recoveryRestoreConfirmBody: (String) -> String = { name ->
             "فایل «$name» روی پارتیشن recovery گوشی مقصد نوشته می‌شود.\n\n• مطمئن شوید این فایل .img دقیقاً مخصوص همین مدل گوشی است.\n• فایل‌های اشتباه یا ناسازگار می‌توانند مانع ورود گوشی به ریکاوری شوند."
         }
         override val recoveryRestoreConfirmBtn = "تایید و بازگردانی"
@@ -441,7 +441,7 @@ object AppStrings {
         override val fastbootPickImg = "انتخاب فایل ایمیج (.img)"
         override val fastbootFlashBtn = "فلش پارتیشن"
         override val fastbootRebootBtn = "ریبوت"
-        override val fastbootFlashDone = { p -> "پارتیشن $p با موفقیت فلش شد" }
+        override val fastbootFlashDone: (String) -> String = { p -> "پارتیشن $p با موفقیت فلش شد" }
         override val fastbootOemSectionTitle = "باز کردن رسمی بوت‌لودر (OEM Unlocking)"
         override val fastbootOemSectionDesc = "فقط زمانی کار می‌کند که مالک دستگاه قبلاً گزینه OEM unlocking را در Developer options روشن کرده باشد. این دستور رسمی اندروید باعث پاک شدن کامل اطلاعات (Factory Reset) می‌شود."
         override val fastbootCheckUnlockBtn = "بررسی وضعیت قفل"
@@ -456,7 +456,7 @@ object AppStrings {
         override val fastbootSlotABtn = "اسلات A"
         override val fastbootSlotBBtn = "اسلات B"
         override val fastbootProtectedConfirmTitle = "هشدار پارتیشن حساس و حیاتی"
-        override val fastbootProtectedConfirmBody = { p ->
+        override val fastbootProtectedConfirmBody: (String) -> String = { p ->
             "⚠️ پارتیشن «$p» جزو پارتیشن‌های حیاتی یا اطلاعات شخصی (IMEI / کالیبراسیون / Userdata / FRP) است.\n\nفلش اشتباه این پارتیشن می‌تواند باعث پریدن آنتن، خرابی سنسورها یا پاک شدن کامل اطلاعات شود. آیا از فلش کردن «$p» مطمئن هستید؟"
         }
         override val fastbootProtectedConfirmBtn = "تایید و فلش پارتیشن"
@@ -472,9 +472,9 @@ object AppStrings {
         override val samCscReadInfoBtn = "خواندن مشخصات و CSC"
         override val samCscChangeBtn = "تغییر CSC با OTG"
         override val samCscRebootBtn = "ریبوت (AT+CFUN=1,1)"
-        override val samCscChangedMsg = { csc -> "تغییر CSC به «$csc» انجام شد ✅ (برای اعمال نهایی گوشی را ریبوت کنید)" }
+        override val samCscChangedMsg: (String) -> String = { csc -> "تغییر CSC به «$csc» انجام شد ✅ (برای اعمال نهایی گوشی را ریبوت کنید)" }
         override val samCscConfirmTitle = "تایید تغییر منطقه (CSC) سامسونگ"
-        override val samCscConfirmBody = { csc ->
+        override val samCscConfirmBody: (String) -> String = { csc ->
             "کد CSC هدف به «$csc» تغییر داده می‌شود (ارسال دستورهای AT+SWATD=0 و AT+PRECONFG=2,$csc).\n\n• توجه: کد $csc حتماً باید داخل بسته Multi-CSC فعلی رام گوشی مقصد موجود باشد.\n• برخی دستگاه‌ها پس از تغییر CSC نیاز به ریبوت یا ریست خودکار دارند."
         }
         override val magiskCardTitle = "ابزار روت با Magisk (دانلود رسمی، تبدیل به ZIP و Sideload)"
@@ -482,12 +482,12 @@ object AppStrings {
         override val magiskDownloadBtn = "دریافت آخرین نسخه Magisk از گیت‌هاب"
         override val magiskConvertBtn = "تبدیل Magisk.apk به فایل فلش‌شدنی (.zip)"
         override val magiskConvertNote = "💡 نکته: معمولاً برای فایل فلش‌شدنی نیازی نیست Magisk را از .apk به .zip تبدیل کنید؛ همین .apk بودن برای فلش کردن در بیشتر ریکاوری‌های کاستوم (TWRP / OrangeFox) و ADB Sideload کفایت می‌کند. این دکمه فقط زمانی لازم است که ریکاوری قدیمی باشد و فایل‌های .apk را نمایش ندهد."
-        override val magiskConvertDone = { name -> "فایل فلش‌شدنی $name با موفقیت ساخته شد" }
+        override val magiskConvertDone: (String) -> String = { name -> "فایل فلش‌شدنی $name با موفقیت ساخته شد" }
         override val magiskInvalidApkError = "فایل انتخاب‌شده یک APK/ZIP معتبر نیست (هدر PK یافت نشد)."
         override val sideloadTitle = "فلش در ریکاوری کاستوم (ADB Sideload)"
         override val sideloadReadyTitle = "حالت ADB Sideload فعال است — آماده فلش مستقیم"
-        override val sideloadAutoSyncedNote = { name -> "فایل «$name» به‌صورت خودکار برای Sideload آماده شد ✅" }
-        override val adbToolsCollapsedInSideloadTitle = { open ->
+        override val sideloadAutoSyncedNote: (String) -> String = { name -> "فایل «$name» به‌صورت خودکار برای Sideload آماده شد ✅" }
+        override val adbToolsCollapsedInSideloadTitle: (Boolean) -> String = { open ->
             if (open) "بستن سایر ابزارهای غیرفعال در حالت Sideload"
             else "نمایش سایر ابزارهای ADB / TWRP و Fastboot (غیرفعال در Sideload)"
         }
@@ -576,7 +576,7 @@ object AppStrings {
             "• خطای SW REV. CHECK FAIL (Fused/Binary) روی صفحه گوشی مقصد؟ یعنی باینری (کاراکتر پنجم از آخر ورژن رام، مثلاً U9 یا S8) فایل انتخابی قدیمی‌تر از باینری فعلی گوشی است؛ سامسونگ اجازه دانگرید باینری را نمی‌دهد و باید رام با باینری مساوی یا بالاتر دانلود کنید.\n" +
             "• خطای KG State / RMM / Prenormal؟ به دلیل قفل امنیتی KnoxGuard/OEM امکان فلش فایل غیررسمی وجود ندارد و فقط باید رام رسمی امضاشده همان مدل فلش شود.\n" +
             "• توقف روی SetupConnection یا قطع ناگهانی؟ یک‌بار با «ولوم پایین + پاور (۷ تا ۱۰ ثانیه)» گوشی مقصد را ریستارت اجباری کنید، دوباره به Downloading... بروید و گزینه Enhanced Speed 1MB را خاموش کرده و مجدد تست کنید."
-        override val logsTitle = { n -> "گزارش زنده USB ($n)" }
+        override val logsTitle: (Int) -> String = { n -> "گزارش زنده USB ($n)" }
         override val copyBtn = "کپی"
         override val clearBtn = "پاک"
         override val logsCopiedMsg = "گزارش در حافظه کپی شد"
@@ -593,15 +593,15 @@ object AppStrings {
         override val updateCardTitle = "بررسی نسخه جدید (غیرمزاحم و اختیاری)"
         override val updateCheckBtn = "بررسی نسخه جدید"
         override val updateCheckingMsg = "در حال بررسی آخرین نسخه در گیت‌هاب..."
-        override val updateUpToDateMsg = { v -> "شما در حال استفاده از آخرین نسخه ($v) هستید ✅" }
-        override val updateAvailableMsg = { v -> "نسخه جدید $v منتشر شده است!" }
-        override val updateCheckFailedMsg = { err -> "امکان بررسی نسخه جدید فراهم نشد ($err)" }
+        override val updateUpToDateMsg: (String) -> String = { v -> "شما در حال استفاده از آخرین نسخه ($v) هستید ✅" }
+        override val updateAvailableMsg: (String) -> String = { v -> "نسخه جدید $v منتشر شده است!" }
+        override val updateCheckFailedMsg: (String) -> String = { err -> "امکان بررسی نسخه جدید فراهم نشد ($err)" }
         override val updateMarketNote = "هیچ پنجره اجباری روی صفحه ظاهر نمی‌شود؛ می‌توانید هر زمان از گیت‌هاب یا سایر مارکت‌های اندرویدی برنامه را به‌روزرسانی کنید."
         override val updateOpenReleaseBtn = "مشاهده و دانلود نسخه جدید در گیت‌هاب"
         override val updateAutoCheckLabel = "بررسی بی‌صدا در پس‌زمینه تنظیمات"
         override val updateAutoCheckHint = "فقط وضعیت آپدیت را در همین بخش به‌روز می‌کند (بدون هیچ پیام اجباری روی صفحه)."
         override val aboutTitle = "فلش‌تول OTG — OTG FlashTool"
-        override val aboutVersionLine = { v -> "نسخه $v · ابزار متن‌باز فلش موبایل به موبایل بدون نیاز به کامپیوتر" }
+        override val aboutVersionLine: (String) -> String = { v -> "نسخه $v · ابزار متن‌باز فلش موبایل به موبایل بدون نیاز به کامپیوتر" }
         override val aboutDesc = "توسعه‌یافته با Kotlin و Jetpack Compose برای ارتباط مستقیم با دستگاه دوم از طریق رابط استاندارد USB Host اندروید (Download Mode v2/v3، بی‌سیم TCP 13579، ADB، ریکاوری کاستوم و Fastboot) با درایورهای داخلی سامسونگ و سایر برندها."
         override val githubCardTitle = "سورس‌کد و دریافت آپدیت‌ها (GitHub)"
         override val githubOpenRepo = "صفحه گیت‌هاب"
@@ -650,23 +650,23 @@ object AppStrings {
         override val usbReadyDefault = "Ready — connect OTG adapter to host phone and regular USB cable to target phone"
         override val usbNoDevice = "No USB device detected — verify OTG cable direction"
         override val usbNoHostWarning = "Warning: This host phone does not report Android USB OTG Host support"
-        override val usbDevicesFound = { n -> "$n external USB device(s) detected — tap to connect" }
+        override val usbDevicesFound: (Int) -> String = { n -> "$n external USB device(s) detected — tap to connect" }
         override val usbDisconnect = "Disconnect"
         override val usbScanConnect = "Scan & Connect"
         override val usbConnect = "Connect"
-        override val usbDetectedProto = { p -> "Detected protocol: $p" }
-        override val usbDriverLabel = { d -> "Built-in driver: $d" }
+        override val usbDetectedProto: (String) -> String = { p -> "Detected protocol: $p" }
+        override val usbDriverLabel: (String) -> String = { d -> "Built-in driver: $d" }
         override val usbConnecting = "Connecting & auto-detecting protocol..."
         override val usbDisconnectedMsg = "Disconnected"
         override val usbPermDenied = "USB permission was denied"
-        override val usbMassStorageStatus = { d -> "USB Flash Drive ($d) detected — OTG cable is healthy ✅. Keeping usb-storage active for Android SAF; tap 'Browse USB Flash / Folder (SAF)' to load firmware or ZIP files." }
+        override val usbMassStorageStatus: (String) -> String = { d -> "USB Flash Drive ($d) detected — OTG cable is healthy ✅. Keeping usb-storage active for Android SAF; tap 'Browse USB Flash / Folder (SAF)' to load firmware or ZIP files." }
         override val usbBrowseFlashBtn = "Browse USB Flash / Folder (SAF)"
         override val safBrowserTitle = "USB Flash Drive & Folder Firmware Browser (SAF)"
         override val safBrowserDesc = "Load Samsung 5-file archives, TWRP ZIPs, APKs, or Fastboot/Recovery .img files directly from your attached USB flash drive or folder:"
         override val safBrowserEmpty = "No flashable files (.tar, .tar.md5, .zip, .apk, .img, .pit) found in this folder."
-        override val safBrowserAutoFillSamBtn = { n -> "Auto-Load $n Samsung Slots (BL/AP/CP/CSC)" }
-        override val safBrowserAutoFillDone = { n -> "$n Samsung firmware slots loaded automatically ✅" }
-        override val safBrowserLoadSlotDone = { name, slot -> "Loaded $name into $slot ✅" }
+        override val safBrowserAutoFillSamBtn: (Int) -> String = { n -> "Auto-Load $n Samsung Slots (BL/AP/CP/CSC)" }
+        override val safBrowserAutoFillDone: (Int) -> String = { n -> "$n Samsung firmware slots loaded automatically ✅" }
+        override val safBrowserLoadSlotDone: (String, String) -> String = { name, slot -> "Loaded $name into $slot ✅" }
         override val safBrowserPickAnotherBtn = "Choose Another Drive / Folder"
         override val processing = "Processing..."
         override val cancelBtn = "Cancel"
@@ -677,7 +677,7 @@ object AppStrings {
         override val wirelessIpLabel = "Host IP"
         override val wirelessPortLabel = "TCP Port"
         override val wirelessConnectBtn = "Connect Wi-Fi"
-        override val wirelessConnectedMsg = { ep -> "Wireless Download Mode connected ($ep)" }
+        override val wirelessConnectedMsg: (String) -> String = { ep -> "Wireless Download Mode connected ($ep)" }
         override val wirelessConnectingMsg = "Connecting wirelessly to Download Mode..."
         override val slotsTitle = "5-File Firmware Slots (Download Mode)"
         override val slotsDesc = "Pick local .tar, .tar.md5, or .lz4 firmware files via Android SAF. Supports protocol v2/v3, 1MB Enhanced Speed, Wireless TCP 13579, and Multi-Target USB Hub flashing."
@@ -716,7 +716,7 @@ object AppStrings {
         override val abSlotBLabel = "Slot B"
         override val abBothLabel = "Both (A+B)"
         override val inspectPartitionsBtn = "Inspect & Select Partitions"
-        override val partitionsSelectedTitle = { sel, total -> "Selected Partitions to Flash ($sel / $total)" }
+        override val partitionsSelectedTitle: (Int, Int) -> String = { sel, total -> "Selected Partitions to Flash ($sel / $total)" }
         override val rebootDeviceBtn = "Reboot"
         override val redownloadBtn = "Redownload"
         override val shutdownBtn = "Shutdown"
@@ -725,21 +725,21 @@ object AppStrings {
         override val flashDangerConfirmBtn = "Confirm & Flash"
         override val readPitBtn = "Read PIT"
         override val startFlashBtn = "Start Flash"
-        override val startFlashMultiBtn = { n -> "Flash ($n files)" }
-        override val flashAllUsbBtn = { n -> "Flash All $n USB Targets (Hub)" }
+        override val startFlashMultiBtn: (Int) -> String = { n -> "Flash ($n files)" }
+        override val flashAllUsbBtn: (Int) -> String = { n -> "Flash All $n USB Targets (Hub)" }
         override val multiTargetStatusTitle = "Concurrent Multi-Target Progress (USB Hub)"
-        override val pitTableTitle = { n -> "Target Device PIT Table ($n partitions)" }
+        override val pitTableTitle: (Int) -> String = { n -> "Target Device PIT Table ($n partitions)" }
         override val flashPassMsg = "PASS! All selected firmware slots flashed successfully"
         override val notifFlashTitle = "USB OTG Flashing"
         override val notifFlashKeepConnected = "Do not disconnect the OTG cable until flashing finishes"
-        override val notifFastbootTitle = { p -> "Fastboot Flash ($p)" }
+        override val notifFastbootTitle: (String) -> String = { p -> "Fastboot Flash ($p)" }
         override val adbCardTitle = "ADB Controls (Reboot Modes & Shell)"
-        override val adbModeBadge = { m -> "Active ADB Mode: $m" }
+        override val adbModeBadge: (String) -> String = { m -> "Active ADB Mode: $m" }
         override val adbSideloadModeHint = "Target is currently in 'ADB Sideload' mode; Shell & Reboot are disabled here—only Sideload .zip transfers are accepted."
         override val adbCmdLabel = "ADB Shell Command"
         override val adbRunShellBtn = "Run Shell Command"
         override val adbEmptyOutput = "(empty output)"
-        override val adbRebootSent = { t -> "Reboot command sent to: $t" }
+        override val adbRebootSent: (String) -> String = { t -> "Reboot command sent to: $t" }
         override val adbRestartBtn = "Restart"
         override val adbEdlBtn = "EDL (9008)"
         override val adbSafeModeBtn = "Safe Mode"
@@ -750,7 +750,7 @@ object AppStrings {
         override val twrpSideloadActiveNotice = "⚠️ Target is currently in ADB Sideload mode; Direct TWRP Install & ADB Push are disabled until you tap Cancel Sideload on the phone, or scroll down to flash via ADB Sideload."
         override val twrpPickZipBtn = "Select Flashable (.zip / Magisk .apk)"
         override val twrpDirectFlashBtn = "Push & Install directly in TWRP"
-        override val twrpFlashDone = { name -> "$name pushed & installed in Custom Recovery ✅" }
+        override val twrpFlashDone: (String) -> String = { name -> "$name pushed & installed in Custom Recovery ✅" }
         override val twrpStartSideloadBtn = "Enter Sideload"
         override val twrpCancelSideloadBtn = "Cancel Sideload"
         override val twrpCancelSideloadDone = "Sideload cancel signal sent to recovery"
@@ -760,18 +760,18 @@ object AppStrings {
         override val adbPushPathLabel = "Target remote path"
         override val adbPushPickBtn = "Select Source File"
         override val adbPushSendBtn = "Send File (ADB Push)"
-        override val adbPushDone = { path -> "File pushed to $path ✅" }
+        override val adbPushDone: (String) -> String = { path -> "File pushed to $path ✅" }
         override val adbInstallApkBtn = "Direct Install APK on Target (pm install)"
-        override val adbInstallApkDone = { name -> "APK $name installed on target ✅" }
+        override val adbInstallApkDone: (String) -> String = { name -> "APK $name installed on target ✅" }
         override val recoveryBackupCardTitle = "Recovery Partition Backup & Restore (.img)"
         override val recoveryBackupCardDesc = "Back up the target phone's recovery partition directly over OTG to your host phone (requires Custom Recovery or Rooted ADB), and restore any saved recovery.img via ADB/TWRP or Fastboot."
         override val recoveryBackupStartBtn = "Backup Recovery (.img)"
-        override val recoveryBackupDoneMsg = { name -> "Recovery backup saved to $name ✅" }
+        override val recoveryBackupDoneMsg: (String) -> String = { name -> "Recovery backup saved to $name ✅" }
         override val recoveryRestorePickBtn = "Select Recovery Image (.img)"
         override val recoveryRestoreStartBtn = "Restore Recovery (.img)"
-        override val recoveryRestoreDoneMsg = { name -> "$name restored to recovery partition ✅" }
+        override val recoveryRestoreDoneMsg: (String) -> String = { name -> "$name restored to recovery partition ✅" }
         override val recoveryRestoreConfirmTitle = "Confirm Recovery Partition Restore"
-        override val recoveryRestoreConfirmBody = { name ->
+        override val recoveryRestoreConfirmBody: (String) -> String = { name ->
             "This will overwrite the target device's recovery partition with '$name'.\n\n• Make sure this .img matches the exact target phone model.\n• Flashing an incompatible recovery image can prevent booting into recovery."
         }
         override val recoveryRestoreConfirmBtn = "Confirm & Restore"
@@ -780,7 +780,7 @@ object AppStrings {
         override val fastbootPickImg = "Select Image File (.img)"
         override val fastbootFlashBtn = "Flash Partition"
         override val fastbootRebootBtn = "Reboot"
-        override val fastbootFlashDone = { p -> "Partition $p flashed successfully" }
+        override val fastbootFlashDone: (String) -> String = { p -> "Partition $p flashed successfully" }
         override val fastbootOemSectionTitle = "Official Bootloader / OEM Unlocking"
         override val fastbootOemSectionDesc = "Requires the device owner to first enable 'OEM unlocking' in Developer options. Official Android bootloader unlock performs a mandatory factory data wipe."
         override val fastbootCheckUnlockBtn = "Check Lock Status"
@@ -795,7 +795,7 @@ object AppStrings {
         override val fastbootSlotABtn = "Slot A"
         override val fastbootSlotBBtn = "Slot B"
         override val fastbootProtectedConfirmTitle = "Protected / Critical Partition Guard"
-        override val fastbootProtectedConfirmBody = { p ->
+        override val fastbootProtectedConfirmBody: (String) -> String = { p ->
             "⚠️ Partition '$p' is a critical calibration, identity, or userdata partition (IMEI / EFS / NVRAM / Persist / FRP / Userdata).\n\nFlashing the wrong image to '$p' can erase cellular baseband calibration or user data. Are you sure you want to proceed?"
         }
         override val fastbootProtectedConfirmBtn = "Confirm & Flash"
@@ -811,9 +811,9 @@ object AppStrings {
         override val samCscReadInfoBtn = "Read Info & CSC"
         override val samCscChangeBtn = "Change CSC (OTG)"
         override val samCscRebootBtn = "Reboot (AT+CFUN=1,1)"
-        override val samCscChangedMsg = { csc -> "CSC changed to '$csc' ✅ (reboot target device to apply fully)" }
+        override val samCscChangedMsg: (String) -> String = { csc -> "CSC changed to '$csc' ✅ (reboot target device to apply fully)" }
         override val samCscConfirmTitle = "Confirm Samsung CSC Region Change"
-        override val samCscConfirmBody = { csc ->
+        override val samCscConfirmBody: (String) -> String = { csc ->
             "This sends AT+SWATD=0 and AT+PRECONFG=2,$csc to the Samsung USB Modem.\n\n• '$csc' must exist inside the installed Multi-CSC firmware package.\n• Some Samsung devices perform an automatic carrier/CSC reconfiguration or require a reboot afterward."
         }
         override val magiskCardTitle = "Magisk Root Toolkit (Official GitHub, APK → ZIP & Sideload)"
@@ -821,12 +821,12 @@ object AppStrings {
         override val magiskDownloadBtn = "Get Latest Official Magisk (GitHub)"
         override val magiskConvertBtn = "Convert Magisk.apk to Flashable .zip"
         override val magiskConvertNote = "💡 Tip: Usually you do NOT need to convert Magisk.apk to .zip — keeping it as .apk is already enough for flashing in most custom recoveries (TWRP / OrangeFox) and ADB Sideload. Only convert to .zip if an older recovery hides .apk files."
-        override val magiskConvertDone = { name -> "Flashable $name saved successfully" }
+        override val magiskConvertDone: (String) -> String = { name -> "Flashable $name saved successfully" }
         override val magiskInvalidApkError = "Selected file is not a valid APK/ZIP archive (missing PK signature)."
         override val sideloadTitle = "Custom Recovery Flash (ADB Sideload)"
         override val sideloadReadyTitle = "ADB Sideload Mode Active — Ready to Flash"
-        override val sideloadAutoSyncedNote = { name -> "Auto-loaded '$name' for ADB Sideload ✅" }
-        override val adbToolsCollapsedInSideloadTitle = { open ->
+        override val sideloadAutoSyncedNote: (String) -> String = { name -> "Auto-loaded '$name' for ADB Sideload ✅" }
+        override val adbToolsCollapsedInSideloadTitle: (Boolean) -> String = { open ->
             if (open) "Hide Other Tools (Disabled in Sideload Mode)"
             else "Show Other ADB / TWRP & Fastboot Tools (Disabled in Sideload)"
         }
@@ -914,7 +914,7 @@ object AppStrings {
             "• Target screen says 'SW REV. CHECK FAIL'? Your firmware binary revision (5th char from end) is older than what is installed; Samsung blocks bootloader downgrades—flash equal or newer binary.\n" +
             "• KG State / RMM / Prenormal? Only official stock signed firmware matching the model can be flashed.\n" +
             "• Stuck on SetupConnection or mid-transfer? Force reboot the target phone (Volume Down + Power for 7–10s), re-enter 'Downloading...', disable Enhanced Speed 1MB if needed, and retry."
-        override val logsTitle = { n -> "Live USB Hardware Logs ($n)" }
+        override val logsTitle: (Int) -> String = { n -> "Live USB Hardware Logs ($n)" }
         override val copyBtn = "Copy"
         override val clearBtn = "Clear"
         override val logsCopiedMsg = "Logs copied to clipboard"
@@ -931,15 +931,15 @@ object AppStrings {
         override val updateCardTitle = "App Updates (Non-Intrusive & Optional)"
         override val updateCheckBtn = "Check for Updates"
         override val updateCheckingMsg = "Checking latest GitHub release..."
-        override val updateUpToDateMsg = { v -> "You are already on the latest version ($v) ✅" }
-        override val updateAvailableMsg = { v -> "New version $v is available!" }
-        override val updateCheckFailedMsg = { err -> "Could not check updates ($err)" }
+        override val updateUpToDateMsg: (String) -> String = { v -> "You are already on the latest version ($v) ✅" }
+        override val updateAvailableMsg: (String) -> String = { v -> "New version $v is available!" }
+        override val updateCheckFailedMsg: (String) -> String = { err -> "Could not check updates ($err)" }
         override val updateMarketNote = "Zero forced popups or overlays are shown; you can always update from GitHub or any other Android app market/store you installed from."
         override val updateOpenReleaseBtn = "Open New Release on GitHub"
         override val updateAutoCheckLabel = "Quiet background check in Settings"
         override val updateAutoCheckHint = "Updates the status inside Settings only — never interrupts you with popups."
         override val aboutTitle = "OTG FlashTool"
-        override val aboutVersionLine = { v -> "Version $v · Open-Source Mobile-to-Mobile USB Flasher" }
+        override val aboutVersionLine: (String) -> String = { v -> "Version $v · Open-Source Mobile-to-Mobile USB Flasher" }
         override val aboutDesc = "Built with Kotlin & Jetpack Compose for direct communication with an external target device via official Android USB Host API (Download Mode v2/v3, Wireless TCP 13579, ADB, Custom Recovery & Fastboot) with built-in Samsung and universal OEM USB drivers."
         override val githubCardTitle = "Source Code & APK Updates (GitHub)"
         override val githubOpenRepo = "GitHub Repo"
