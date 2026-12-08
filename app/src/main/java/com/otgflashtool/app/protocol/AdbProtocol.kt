@@ -37,9 +37,11 @@ class AdbProtocol(
         private const val AUTH_RSAPUBLICKEY = 3
 
         private const val VERSION = 0x01000001
-        private const val MAX_DATA = 256 * 1024
+        private const val MAX_DATA = 16384
+        private const val MAX_RX_PACKET = 1024 * 1024
         private const val ANDROID_USBFS_MAX_CHUNK = 16384
-        private const val SYNC_MAX_DATA = 65536
+        private const val SAFE_WRTE_MAX_DATA = 4096
+        private const val SYNC_DATA_CHUNK = 16376
     }
 
     private data class Packet(val cmd: Int, val arg0: Int, val arg1: Int, val payload: ByteArray)
@@ -140,7 +142,7 @@ class AdbProtocol(
         val cmd = header.getInt(0)
         val arg0 = header.getInt(4)
         val arg1 = header.getInt(8)
-        val len = header.getInt(12).coerceIn(0, MAX_DATA * 4)
+        val len = header.getInt(12).coerceIn(0, MAX_RX_PACKET)
         val payload = if (len > 0) readExact(len, timeoutMs, isCancelled) else ByteArray(0)
         return Packet(cmd, arg0, arg1, payload)
     }
@@ -406,27 +408,83 @@ class AdbProtocol(
             }
         }
 
-        val syncStream = ByteArrayOutputStream()
         val syncIn = ArrayDeque<Byte>()
-        val wrteLimit = maxOf(4096, min(remoteMaxData, SYNC_MAX_DATA))
+        val wrteLimit = min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024)
+        val totalTarget = maxOf(fileSize, 1L)
+        var ackedFileBytes = 0L
+        var lastProgressBytes = -1L
+        var lastProgressAtMs = 0L
+        var loggedFirstDataAck = false
 
-        fun sendSyncPayload(data: ByteArray) {
+        fun extractSyncFailMessage(): String? {
+            if (syncIn.size < 8) return null
+            val arr = ByteArray(syncIn.size)
+            for (i in arr.indices) arr[i] = syncIn.elementAt(i)
+            if (String(arr, 0, 4, Charsets.US_ASCII) != "FAIL") return null
+            val msgLen = ByteBuffer.wrap(arr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt()
+            if (msgLen <= 0 || arr.size < 8 + msgLen) return "Sync FAIL"
+            return String(arr, 8, msgLen, Charsets.UTF_8)
+        }
+
+        fun emitProgress(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            val capped = min(ackedFileBytes, maxOf(fileSize, ackedFileBytes))
+            val denom = maxOf(fileSize, ackedFileBytes)
+            if (force ||
+                lastProgressBytes < 0L ||
+                capped - lastProgressBytes >= 65536L ||
+                now - lastProgressAtMs >= 120L
+            ) {
+                lastProgressBytes = capped
+                lastProgressAtMs = now
+                onProgress(capped, denom)
+            }
+        }
+
+        fun sendSyncPayload(data: ByteArray, headerBytesCount: Int = data.size) {
             var pos = 0
+            var remainingHeader = headerBytesCount.coerceIn(0, data.size)
             while (pos < data.size) {
                 if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
                 val len = min(wrteLimit, data.size - pos)
                 val part = if (pos == 0 && len == data.size) data else data.copyOfRange(pos, pos + len)
-                sendPacket(A_WRTE, localId, remoteId, part)
-                while (true) {
-                    val ack = readPacket(30000, isCancelled)
-                    if (ack.arg1 != localId) continue
-                    if (ack.cmd == A_OKAY) break
-                    if (ack.cmd == A_WRTE) {
-                        for (b in ack.payload) syncIn.addLast(b)
-                        sendPacket(A_OKAY, localId, remoteId)
-                    } else if (ack.cmd == A_CLSE) {
-                        throw IllegalStateException("کانال ADB Sync حین انتقال بسته شد.")
+                try {
+                    sendPacket(A_WRTE, localId, remoteId, part)
+                    while (true) {
+                        val ack = readPacket(30000, isCancelled)
+                        if (ack.arg1 != localId) continue
+                        if (ack.cmd == A_OKAY) break
+                        if (ack.cmd == A_WRTE) {
+                            for (b in ack.payload) syncIn.addLast(b)
+                            sendPacket(A_OKAY, localId, remoteId)
+                        } else if (ack.cmd == A_CLSE) {
+                            val failMsg = extractSyncFailMessage()
+                            if (failMsg != null) {
+                                throw IllegalStateException("خطای ذخیره فایل در $remotePath: $failMsg")
+                            }
+                            throw IllegalStateException("کانال ADB Sync حین انتقال بسته شد (ارسال‌شده=${ackedFileBytes} بایت).")
+                        }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: IllegalStateException) {
+                    if (e.message?.contains("Timeout") == true) {
+                        throw IllegalStateException(
+                            "${e.message} (ارسال‌شده=$ackedFileBytes/$totalTarget بایت · wrte=${wrteLimit}B · maxdata=$remoteMaxData)"
+                        )
+                    }
+                    throw e
+                }
+                val usedHeader = min(remainingHeader, len)
+                remainingHeader -= usedHeader
+                val dataAcked = len - usedHeader
+                if (dataAcked > 0) {
+                    ackedFileBytes += dataAcked.toLong()
+                    if (!loggedFirstDataAck) {
+                        loggedFirstDataAck = true
+                        onLog("اولین بسته داده روی USB تایید شد (ACK · chunk=${wrteLimit}B · maxdata=$remoteMaxData) ✅ — در حال ارسال فایل...")
+                    }
+                    emitProgress(force = ackedFileBytes <= wrteLimit.toLong())
                 }
                 pos += len
             }
@@ -449,21 +507,30 @@ class AdbProtocol(
                             out[got++] = syncIn.removeFirst()
                         }
                     }
-                    A_CLSE -> throw IllegalStateException("پایان غیرمنتظره کانال ADB Sync.")
+                    A_CLSE -> {
+                        val failMsg = extractSyncFailMessage()
+                        if (failMsg != null) {
+                            throw IllegalStateException("خطای ذخیره فایل در $remotePath: $failMsg")
+                        }
+                        throw IllegalStateException("پایان غیرمنتظره کانال ADB Sync.")
+                    }
                 }
             }
             return out
         }
 
         try {
-            // SEND + len + "<remotePath>,0644"
+            // 1. Send SEND + len + "<remotePath>,0644" first so remote open/permission issues fail fast
             val specBytes = "$remotePath,33188".toByteArray(Charsets.UTF_8) // 0100644 (regular file 0644)
-            syncStream.reset()
-            syncStream.write("SEND".toByteArray(Charsets.US_ASCII))
-            syncStream.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(specBytes.size).array())
-            syncStream.write(specBytes)
+            val sendHdr = ByteBuffer.allocate(8 + specBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("SEND".toByteArray(Charsets.US_ASCII))
+                putInt(specBytes.size)
+                put(specBytes)
+            }.array()
+            sendSyncPayload(sendHdr)
 
-            val buf = ByteArray(SYNC_MAX_DATA)
+            // 2. Stream file chunks aligned so (8B DATA header + SYNC_DATA_CHUNK) = exact multiple of SAFE_WRTE_MAX_DATA
+            val buf = ByteArray(SYNC_DATA_CHUNK)
             var sentTotal = 0L
             resolver.openInputStream(uri)?.use { input ->
                 while (true) {
@@ -472,29 +539,25 @@ class AdbProtocol(
                     }
                     val n = input.read(buf)
                     if (n <= 0) break
-                    val chunkHeader = ByteArray(8)
-                    chunkHeader[0] = 'D'.code.toByte()
-                    chunkHeader[1] = 'A'.code.toByte()
-                    chunkHeader[2] = 'T'.code.toByte()
-                    chunkHeader[3] = 'A'.code.toByte()
-                    ByteBuffer.wrap(chunkHeader, 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(n)
+                    val dataPacket = ByteArray(8 + n)
+                    dataPacket[0] = 'D'.code.toByte()
+                    dataPacket[1] = 'A'.code.toByte()
+                    dataPacket[2] = 'T'.code.toByte()
+                    dataPacket[3] = 'A'.code.toByte()
+                    ByteBuffer.wrap(dataPacket, 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(n)
+                    System.arraycopy(buf, 0, dataPacket, 8, n)
 
-                    syncStream.write(chunkHeader)
-                    syncStream.write(buf, 0, n)
-
-                    if (syncStream.size() >= wrteLimit) {
-                        sendSyncPayload(syncStream.toByteArray())
-                        syncStream.reset()
-                    }
+                    sendSyncPayload(dataPacket, headerBytesCount = 8)
                     sentTotal += n
-                    onProgress(min(sentTotal, maxOf(fileSize, sentTotal)), maxOf(fileSize, sentTotal))
                 }
             } ?: throw IllegalStateException("امکان باز کردن فایل محلی برای ارسال وجود ندارد.")
 
             val mtimeSec = (System.currentTimeMillis() / 1000L).toInt()
-            syncStream.write("DONE".toByteArray(Charsets.US_ASCII))
-            syncStream.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(mtimeSec).array())
-            sendSyncPayload(syncStream.toByteArray())
+            val donePacket = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("DONE".toByteArray(Charsets.US_ASCII))
+                putInt(mtimeSec)
+            }.array()
+            sendSyncPayload(donePacket)
 
             val statusBytes = readSyncExact(8, timeoutMs = 45000)
             val statusId = String(statusBytes, 0, 4, Charsets.US_ASCII)
@@ -506,12 +569,14 @@ class AdbProtocol(
             if (statusId != "OKAY") {
                 throw IllegalStateException("پاسخ نامعتبر از ADB Sync: $statusId")
             }
-            sendSyncPayload(
-                byteArrayOf(
-                    'Q'.code.toByte(), 'U'.code.toByte(), 'I'.code.toByte(), 'T'.code.toByte(),
-                    0, 0, 0, 0
+            runCatching {
+                sendSyncPayload(
+                    byteArrayOf(
+                        'Q'.code.toByte(), 'U'.code.toByte(), 'I'.code.toByte(), 'T'.code.toByte(),
+                        0, 0, 0, 0
+                    )
                 )
-            )
+            }
             onProgress(maxOf(fileSize, sentTotal), maxOf(fileSize, sentTotal))
             onLog("فایل با موفقیت در $remotePath ذخیره شد ($sentTotal بایت) ✅")
         } finally {
@@ -689,6 +754,13 @@ class AdbProtocol(
         } catch (ce: CancellationException) {
             runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
             throw ce
+        } catch (e: Exception) {
+            if (e.message?.contains("Timeout") == true) {
+                throw IllegalStateException(
+                    "${e.message}\n• اگر پورت USB یا حافظه /sdcard در ریکاوری قفل شد، در ریکاوری وارد Advanced → ADB Sideload شوید و از دکمه «ADB Sideload» همین بخش استفاده کنید."
+                )
+            }
+            throw e
         }
         if (isCancelled()) {
             runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
@@ -753,9 +825,9 @@ class AdbProtocol(
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
 
         val blockSize = 65536
-        val wrteLimit = maxOf(4096, min(remoteMaxData, blockSize))
+        val wrteLimit = min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024)
         val localId = localIdCounter++
-        onLog("شروع ADB Sideload (sideload-host:$fileSize:$blockSize · maxdata=$wrteLimit)...")
+        onLog("شروع ADB Sideload (sideload-host:$fileSize:$blockSize · wrte=${wrteLimit}B · maxdata=$remoteMaxData)...")
         sendPacket(A_OPEN, localId, 0, "sideload-host:$fileSize:$blockSize\u0000".toByteArray(Charsets.US_ASCII))
 
         var openResp = readPacket(30000, isCancelled)
@@ -915,6 +987,8 @@ class AdbProtocol(
                     }
 
                     var pos = 0
+                    val blockStartBytes = sentBlocksBytes
+                    var lastSideloadReportAt = 0L
                     while (pos < payload.size) {
                         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
                         val partLen = min(wrteLimit, payload.size - pos)
@@ -922,8 +996,13 @@ class AdbProtocol(
                         sendPacket(A_WRTE, localId, remoteId, part)
                         waitForOkayAndQueueWrte()
                         pos += partLen
+                        val now = System.currentTimeMillis()
+                        if (now - lastSideloadReportAt >= 120L || pos == payload.size) {
+                            lastSideloadReportAt = now
+                            onProgress(min(fileSize, blockStartBytes + pos.toLong()), fileSize)
+                        }
                     }
-                    sentBlocksBytes = min(fileSize, sentBlocksBytes + payload.size.toLong())
+                    sentBlocksBytes = min(fileSize, blockStartBytes + payload.size.toLong())
                     onProgress(sentBlocksBytes, fileSize)
                 }
             } catch (ce: CancellationException) {
@@ -974,7 +1053,7 @@ class AdbProtocol(
         }
 
         val syncIn = ArrayDeque<Byte>()
-        val wrteLimit = maxOf(4096, min(remoteMaxData, SYNC_MAX_DATA))
+        val wrteLimit = min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024)
 
         fun sendSyncPayload(data: ByteArray) {
             var pos = 0
@@ -1039,7 +1118,7 @@ class AdbProtocol(
                     val arg = ByteBuffer.wrap(chunkHdr, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt()
                     when (tag) {
                         "DATA" -> {
-                            val chunkSize = arg.coerceIn(0, SYNC_MAX_DATA * 4)
+                            val chunkSize = arg.coerceIn(0, 256 * 1024)
                             if (chunkSize > 0) {
                                 val data = readSyncExact(chunkSize, timeoutMs = 45000)
                                 output.write(data)

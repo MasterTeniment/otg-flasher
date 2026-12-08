@@ -167,7 +167,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.6"
+private const val APP_VERSION_LABEL = "v3.2.7"
 
 data class PickedFile(
     val uri: Uri,
@@ -968,7 +968,7 @@ class MainActivity : ComponentActivity() {
                 scope.launch {
                     resetOperationCancellation()
                     isBusy = true
-                    progressFraction = 0.01f
+                    progressFraction = 0f
                     progressLabel = "APK Install (${picked.name})"
                     FlashForegroundService.update(
                         this@MainActivity,
@@ -1435,12 +1435,20 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        LinearProgressIndicator(
-                            progress = { if (progressFraction > 0f) progressFraction else 0.12f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(8.dp)
-                        )
+                        if (progressFraction > 0f) {
+                            LinearProgressIndicator(
+                                progress = { progressFraction.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                            )
+                        }
                     }
                 }
 
@@ -1978,7 +1986,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 resetOperationCancellation()
                                 isBusy = true
-                                progressFraction = 0.01f
+                                progressFraction = 0f
                                 progressLabel = "TWRP Direct Flash (${zipFile.name})"
                                 FlashForegroundService.update(
                                     this@MainActivity,
@@ -2112,7 +2120,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 resetOperationCancellation()
                                 isBusy = true
-                                progressFraction = 0.01f
+                                progressFraction = 0f
                                 progressLabel = "ADB Push (${srcFile.name})"
                                 FlashForegroundService.update(
                                     this@MainActivity,
@@ -2202,7 +2210,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 resetOperationCancellation()
                                 isBusy = true
-                                progressFraction = 0.01f
+                                progressFraction = 0f
                                 progressLabel = "${s.recoveryRestoreStartBtn} (${srcFile.name})"
                                 FlashForegroundService.update(
                                     this@MainActivity,
@@ -2520,7 +2528,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 resetOperationCancellation()
                                 isBusy = true
-                                progressFraction = 0.01f
+                                progressFraction = 0f
                                 progressLabel = "ADB Sideload (${zipFile.name})"
                                 FlashForegroundService.update(
                                     this@MainActivity,
