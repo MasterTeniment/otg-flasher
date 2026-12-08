@@ -229,8 +229,10 @@ object NativeUsbCore {
         var hasMtp = false
         var hasMassStorage = false
 
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
+        val isSamsung = device.vendorId == TARGET_VENDOR_ID
+        val isDownloadPid = isSamsung && device.productId in DOWNLOAD_MODE_PIDS
+
+        fun scanInterface(iface: UsbInterface) {
             if (iface.interfaceClass == ADB_CLASS && iface.interfaceSubclass == ADB_SUBCLASS) {
                 if (iface.interfaceProtocol == FASTBOOT_PROTOCOL) hasFastboot = true
                 if (iface.interfaceProtocol == ADB_PROTOCOL) hasAdb = true
@@ -245,7 +247,9 @@ object NativeUsbCore {
             if (iface.interfaceClass == UsbConstants.USB_CLASS_MASS_STORAGE) {
                 hasMassStorage = true
             }
-            if (device.vendorId == TARGET_VENDOR_ID &&
+            // Dedicated Samsung Download Mode PIDs (e.g., 0x68C3) may expose a vendor 0xFF/0xFF/0x00 diag interface; never misclassify as MTP
+            if (isSamsung &&
+                !isDownloadPid &&
                 iface.interfaceClass == 0xFF &&
                 iface.interfaceSubclass == 0xFF &&
                 iface.interfaceProtocol == 0x00 &&
@@ -255,12 +259,23 @@ object NativeUsbCore {
             }
         }
 
-        val isSamsung = device.vendorId == TARGET_VENDOR_ID
-        val isDownloadPid = isSamsung && device.productId in DOWNLOAD_MODE_PIDS
+        for (i in 0 until device.interfaceCount) {
+            scanInterface(device.getInterface(i))
+        }
+
+        // Composite devices (e.g., cfg#1=MTP, cfg#2=MTP+CDC+ADB) hide ADB/CDC from device.interfaceCount until all configurations are scanned
+        if (!hasFastboot && !hasAdb && !hasCdcData && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            for (c in 0 until device.configurationCount) {
+                val cfg = device.getConfiguration(c)
+                for (k in 0 until cfg.interfaceCount) {
+                    scanInterface(cfg.getInterface(k))
+                }
+            }
+        }
 
         return when {
             hasFastboot -> DetectedProtocol.FASTBOOT
-            isDownloadPid && !hasMtp && !hasAdb -> DetectedProtocol.DOWNLOAD_MODE
+            isDownloadPid && !hasAdb -> DetectedProtocol.DOWNLOAD_MODE
             hasAdb -> DetectedProtocol.ADB
             isSamsung && hasCdcData && (hasMtp || device.productId in SAMSUNG_AT_COMPOSITE_PIDS) ->
                 DetectedProtocol.SAMSUNG_AT_MODEM
@@ -337,8 +352,7 @@ object NativeUsbCore {
         var compCdcEpIn: UsbEndpoint? = null
         var compCdcEpOut: UsbEndpoint? = null
 
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
+        fun scanBindInterface(iface: UsbInterface) {
             if (iface.interfaceClass == CDC_CTRL_CLASS && compCdcCtrl == null) {
                 compCdcCtrl = iface
             }
@@ -382,10 +396,26 @@ object NativeUsbCore {
             }
         }
 
-        // Fallback: any interface with Bulk IN + Bulk OUT (important for composite descriptors)
+        for (i in 0 until device.interfaceCount) {
+            scanBindInterface(device.getInterface(i))
+        }
+
+        // If active configuration (e.g. cfg#1 MTP) hides ADB/CDC in another configuration (cfg#2), scan all configurations
+        if (dataIface == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            for (c in 0 until device.configurationCount) {
+                val cfg = device.getConfiguration(c)
+                for (k in 0 until cfg.interfaceCount) {
+                    scanBindInterface(cfg.getInterface(k))
+                }
+                if (dataIface != null) break
+            }
+        }
+
+        // Fallback: any interface with Bulk IN + Bulk OUT (only if not MTP image class 0x06)
         if (dataIface == null) {
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)
+                if (iface.interfaceClass == 0x06) continue
                 val (inEp, outEp) = findBulkEndpoints(iface)
                 if (inEp != null && outEp != null) {
                     dataIface = iface
@@ -463,25 +493,11 @@ object NativeUsbCore {
             )
         }
 
-        // For composite Samsung ADB + CDC-ACM Modem devices, also claim the companion CDC-ACM interface cleanly
-        val attachCompanionCdc = finalProtocol == DetectedProtocol.ADB &&
-            device.vendorId == TARGET_VENDOR_ID &&
-            compCdcData != null &&
-            compCdcData.id != dataIface.id
-        if (attachCompanionCdc && compCdcData != null) {
-            val claimedCompanion = runCatching { activeConn.claimInterface(compCdcData, true) }.getOrDefault(false)
-            if (!claimedCompanion) {
-                compCdcCtrl = null
-                compCdcData = null
-                compCdcEpIn = null
-                compCdcEpOut = null
-            }
-        } else {
-            compCdcCtrl = null
-            compCdcData = null
-            compCdcEpIn = null
-            compCdcEpOut = null
-        }
+        // Keep companion CDC-ACM untouched during ADB sessions so composite Samsung Recovery/System ADB endpoints remain stable
+        compCdcCtrl = null
+        compCdcData = null
+        compCdcEpIn = null
+        compCdcEpOut = null
 
         val binding = UsbBinding(
             device = device,
@@ -492,10 +508,10 @@ object NativeUsbCore {
             controlInterface = ctrlIface,
             epIn = epIn,
             epOut = epOut,
-            companionCdcCtrl = compCdcCtrl,
-            companionCdcData = compCdcData,
-            companionCdcEpIn = compCdcEpIn,
-            companionCdcEpOut = compCdcEpOut
+            companionCdcCtrl = null,
+            companionCdcData = null,
+            companionCdcEpIn = null,
+            companionCdcEpOut = null
         )
 
         if (finalProtocol == DetectedProtocol.DOWNLOAD_MODE) {
@@ -506,14 +522,12 @@ object NativeUsbCore {
             } catch (_: InterruptedException) {
             }
         } else if (finalProtocol == DetectedProtocol.SAMSUNG_AT_MODEM) {
-            binding.clearEndpointHalts()
-            binding.drainStaleRx(maxPackets = 6)
+            binding.drainStaleRx(maxPackets = 4)
         } else if (finalProtocol == DetectedProtocol.ADB || finalProtocol == DetectedProtocol.FASTBOOT) {
-            // Ensure clean DATA0/DATA1 endpoints and flush any leftover packets from previous recovery/sideload sessions
-            binding.clearEndpointHalts()
-            binding.drainStaleRx(maxPackets = 8)
+            // Never send unsolicited EP0 CLEAR_FEATURE(ENDPOINT_HALT) on active ADB/Fastboot endpoints,
+            // because raw controlTransfer desynchronizes DATA0/DATA1 toggle on xHCI hosts & s3c-hsotg gadgets.
             try {
-                Thread.sleep(50)
+                Thread.sleep(30)
             } catch (_: InterruptedException) {
             }
         }
@@ -569,18 +583,27 @@ object NativeUsbCore {
             return currentConn to true
         }
 
+        // Wait briefly for host MTP / MediaProvider attach race to settle BEFORE touching USB configurations
+        for (waitMs in listOf(120L, 220L)) {
+            runCatching { Thread.sleep(waitMs) }
+            if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
+                return currentConn to true
+            }
+        }
+
         val targetCfg = if (allowSetConfig) findMatchingConfiguration(device, iface) else null
         val defaultCfgId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && device.configurationCount > 0) {
             device.getConfiguration(0).id
         } else {
             -1
         }
+        val needsConfigSwitch = targetCfg != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP &&
+            targetCfg.id != defaultCfgId
 
-        if (targetCfg != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            if (targetCfg.id != defaultCfgId) {
-                onLog("اینترفیس #${iface.id} در پیکربندی cfg#${targetCfg.id} قرار دارد (فعال فعلی cfg#$defaultCfgId)؛ تلاش فوری برای سوییچ به cfg#${targetCfg.id}...")
-                detachDefaultConfigInterfaces(currentConn, device)
-            }
+        if (needsConfigSwitch && targetCfg != null) {
+            onLog("اینترفیس #${iface.id} در پیکربندی cfg#${targetCfg.id} قرار دارد (فعال فعلی cfg#$defaultCfgId)؛ تلاش برای سوییچ به cfg#${targetCfg.id}...")
+            detachDefaultConfigInterfaces(currentConn, device)
             val setCfgImmediate = runCatching { currentConn.setConfiguration(targetCfg) }.getOrDefault(false)
             onLog("تنظیم پیکربندی USB (cfg#${targetCfg.id}/${device.configurationCount} · setConfiguration=$setCfgImmediate)...")
             if (setCfgImmediate) {
@@ -592,16 +615,11 @@ object NativeUsbCore {
         }
 
         onLog("تلاش مجدد برای تصاحب اینترفیس #${iface.id} (انتظار رهاسازی سرویس‌های سیستمی USB)...")
-        runCatching { Thread.sleep(240) }
-        if (runCatching { currentConn.claimInterface(iface, true) }.getOrDefault(false)) {
-            return currentConn to true
-        }
-
         runCatching { currentConn.close() }
-        runCatching { Thread.sleep(350) }
+        runCatching { Thread.sleep(300) }
         val reopened = usbManager.openDevice(device) ?: return currentConn to false
         currentConn = reopened
-        if (targetCfg != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        if (needsConfigSwitch && targetCfg != null) {
             detachDefaultConfigInterfaces(currentConn, device)
             val setCfgRetry = runCatching { currentConn.setConfiguration(targetCfg) }.getOrDefault(false)
             if (setCfgRetry) {

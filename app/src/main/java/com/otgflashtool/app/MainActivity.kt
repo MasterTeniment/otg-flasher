@@ -151,6 +151,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val ACTION_USB_PERMISSION = "com.otgflashtool.app.USB_PERMISSION"
 private const val PREFS_NAME = "otg_flashtool_prefs"
@@ -167,7 +168,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.7"
+private const val APP_VERSION_LABEL = "v3.2.8"
 
 data class PickedFile(
     val uri: Uri,
@@ -204,6 +205,11 @@ class MainActivity : ComponentActivity() {
     private var statusMessage by mutableStateOf("")
     private var isStatusError by mutableStateOf(false)
     private var isBusy by mutableStateOf(false)
+    @Volatile
+    private var isConnectingUsb: Boolean = false
+    @Volatile
+    private var connectingDeviceId: Int = -1
+    private val usbConnectEpoch = AtomicInteger(0)
     @Volatile
     private var operationCancelled: Boolean = false
     private var cancelRequestedUi by mutableStateOf(false)
@@ -263,7 +269,8 @@ class MainActivity : ComponentActivity() {
                     refreshUsbDevices()
                     if (device != null) {
                         val alreadyBound = activeBinding?.device?.deviceId == device.deviceId
-                        if (alreadyBound) {
+                        val alreadyConnecting = isConnectingUsb && connectingDeviceId == device.deviceId
+                        if (alreadyBound || alreadyConnecting) {
                             addLog("External USB device attached (session already active): ${NativeUsbCore.describeDevice(device)}")
                         } else {
                             val desc = NativeUsbCore.describeDevice(device)
@@ -284,8 +291,11 @@ class MainActivity : ComponentActivity() {
 
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val device = extractUsbDevice(intent)
-                    if (device != null && activeBinding?.device?.deviceId == device.deviceId) {
-                        disconnectActive()
+                    val matchedActive = device != null && activeBinding?.device?.deviceId == device.deviceId
+                    val matchedPending = device != null && isConnectingUsb && connectingDeviceId == device.deviceId
+                    if (matchedActive || matchedPending) {
+                        operationCancelled = true
+                        disconnectActive(asyncClose = true)
                         addLog("USB cable disconnected.")
                     }
                     refreshUsbDevices()
@@ -354,6 +364,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        refreshUsbDevices()
+        val device = extractUsbDevice(intent)
+        if (device != null) {
+            val alreadyBound = activeBinding?.device?.deviceId == device.deviceId
+            val alreadyConnecting = isConnectingUsb && connectingDeviceId == device.deviceId
+            if (!alreadyBound && !alreadyConnecting) {
+                requestPermissionAndConnect(device)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshUsbDevices()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         FlashForegroundService.stop(this)
@@ -361,7 +390,7 @@ class MainActivity : ComponentActivity() {
             unregisterReceiver(usbReceiver)
         } catch (_: Exception) {
         }
-        disconnectActive()
+        disconnectActive(asyncClose = false)
     }
 
     private fun setAppLanguage(lang: AppLanguage, markInitialChosen: Boolean = true) {
@@ -532,21 +561,26 @@ class MainActivity : ComponentActivity() {
             } else {
                 PendingIntent.FLAG_UPDATE_CURRENT
             }
-            val pendingIntent = PendingIntent.getBroadcast(this, 0, explicitIntent, flags)
+            val pendingIntent = PendingIntent.getBroadcast(this, device.deviceId, explicitIntent, flags)
             usbManager.requestPermission(device, pendingIntent)
         }
     }
 
-    private fun disconnectActive() {
+    private fun disconnectActive(asyncClose: Boolean = false) {
+        usbConnectEpoch.incrementAndGet()
+        isConnectingUsb = false
+        connectingDeviceId = -1
         val prevDl = activeDownloadMode
-        if (prevDl != null) {
-            if (prevDl.isWireless) {
-                Thread { prevDl.closeTransport() }.start()
-            } else {
-                prevDl.closeTransport()
-            }
+        val prevBinding = activeBinding
+        if (asyncClose || prevDl?.isWireless == true) {
+            Thread {
+                runCatching { prevDl?.closeTransport() }
+                runCatching { prevBinding?.close() }
+            }.start()
+        } else {
+            runCatching { prevDl?.closeTransport() }
+            runCatching { prevBinding?.close() }
         }
-        activeBinding?.close()
         activeBinding = null
         activeDownloadMode = null
         activeFastboot = null
@@ -564,6 +598,7 @@ class MainActivity : ComponentActivity() {
 
     private fun connectWirelessDownloadMode(host: String, portStr: String, enhancedSpeed: Boolean) {
         if (isBusy) return
+        val epoch = usbConnectEpoch.incrementAndGet()
         val cleanHost = host.trim().ifBlank { DownloadModeProtocol.DEFAULT_WIRELESS_HOST }
         val port = portStr.trim().toIntOrNull()?.takeIf { it in 1..65535 }
             ?: DownloadModeProtocol.DEFAULT_WIRELESS_PORT
@@ -573,82 +608,111 @@ class MainActivity : ComponentActivity() {
         progressLabel = strings().wirelessConnectingMsg
         statusMessage = strings().wirelessConnectingMsg
 
+        val prevDl = activeDownloadMode
+        val prevBinding = activeBinding
+        activeBinding = null
+        activeDownloadMode = null
+        activeFastboot = null
+        activeAdb = null
+        activeAtModem = null
+        samAtInfo = null
+        fastbootInfo = null
+        adbModeState = ""
+        pitEntries = emptyList()
+
         Thread {
             var dl: DownloadModeProtocol? = null
             var promoted = false
             try {
-                activeDownloadMode?.closeTransport()
-                activeBinding?.close()
-                runOnUiThread {
-                    activeBinding = null
-                    activeDownloadMode = null
-                    activeFastboot = null
-                    activeAdb = null
-                    activeAtModem = null
-                    samAtInfo = null
-                    fastbootInfo = null
-                    adbModeState = ""
-                    pitEntries = emptyList()
-                }
+                runCatching { prevDl?.closeTransport() }
+                runCatching { prevBinding?.close() }
                 addLog("اتصال بی‌سیم (NetOdin TCP) به $cleanHost:$port...")
                 dl = DownloadModeProtocol.connectWireless(cleanHost, port)
                 dl.ensureHandshake({ addLog(it) }, enhancedSpeed = enhancedSpeed)
                 val dumpedPit = runCatching { dl.dumpPit { addLog(it) } }.getOrElse { emptyList() }
                 runCatching { dl.endSessionOnly { addLog(it) } }
+                if (usbConnectEpoch.get() != epoch) {
+                    dl.closeTransport()
+                    return@Thread
+                }
                 promoted = true
                 val endpoint = "$cleanHost:$port"
                 runOnUiThread {
-                    activeDownloadMode = dl
-                    pitEntries = dumpedPit
-                    isStatusError = false
-                    statusMessage = strings().wirelessConnectedMsg(endpoint)
+                    if (usbConnectEpoch.get() == epoch) {
+                        activeDownloadMode = dl
+                        pitEntries = dumpedPit
+                        isStatusError = false
+                        statusMessage = strings().wirelessConnectedMsg(endpoint)
+                    } else {
+                        Thread { runCatching { dl.closeTransport() } }.start()
+                    }
                 }
             } catch (e: Exception) {
                 if (!promoted) dl?.closeTransport()
-                addLog("Wireless connection error: ${e.message ?: "unknown"}")
-                runOnUiThread {
-                    isStatusError = true
-                    statusMessage = e.message ?: "Wireless Connection Error"
+                if (usbConnectEpoch.get() == epoch) {
+                    addLog("Wireless connection error: ${e.message ?: "unknown"}")
+                    runOnUiThread {
+                        if (usbConnectEpoch.get() == epoch) {
+                            isStatusError = true
+                            statusMessage = e.message ?: "Wireless Connection Error"
+                        }
+                    }
                 }
             } finally {
                 runOnUiThread {
-                    isBusy = false
-                    progressFraction = 0f
-                    progressLabel = ""
+                    if (usbConnectEpoch.get() == epoch) {
+                        isBusy = false
+                        progressFraction = 0f
+                        progressLabel = ""
+                    }
                 }
             }
         }.start()
     }
 
     private fun connectToDevice(device: UsbDevice) {
-        if (isBusy) return
+        if (isConnectingUsb && connectingDeviceId == device.deviceId) return
+        if (isBusy && !isConnectingUsb && !operationCancelled && activeBinding != null) return
+
+        val epoch = usbConnectEpoch.incrementAndGet()
+        isConnectingUsb = true
+        connectingDeviceId = device.deviceId
+        operationCancelled = false
+        cancelRequestedUi = false
         isBusy = true
         isStatusError = false
         progressFraction = 0.15f
         progressLabel = "1/3 · ${strings().usbConnecting}"
         statusMessage = strings().usbConnecting
 
+        val prevDl = activeDownloadMode
+        val prevBinding = activeBinding
+        activeBinding = null
+        activeDownloadMode = null
+        activeFastboot = null
+        activeAdb = null
+        activeAtModem = null
+        samAtInfo = null
+        fastbootInfo = null
+        adbModeState = ""
+        pitEntries = emptyList()
+
         Thread {
             var pendingBinding: UsbBinding? = null
             var promoted = false
             try {
                 // Close any previous binding silently on worker thread without overwriting statusMessage
-                activeBinding?.close()
-                runOnUiThread {
-                    activeBinding = null
-                    activeDownloadMode = null
-                    activeFastboot = null
-                    activeAdb = null
-                    activeAtModem = null
-                    samAtInfo = null
-                    fastbootInfo = null
-                    adbModeState = ""
-                    pitEntries = emptyList()
-                }
+                runCatching { prevDl?.closeTransport() }
+                runCatching { prevBinding?.close() }
+                if (usbConnectEpoch.get() != epoch) return@Thread
 
                 val targetDevice = usbManager.deviceList.values.firstOrNull { it.deviceId == device.deviceId } ?: device
                 val binding = NativeUsbCore.bindDevice(usbManager, targetDevice) { addLog(it) }
                 pendingBinding = binding
+                if (usbConnectEpoch.get() != epoch) {
+                    binding.close()
+                    return@Thread
+                }
 
                 when (binding.protocol) {
                     DetectedProtocol.DOWNLOAD_MODE -> {
@@ -656,40 +720,60 @@ class MainActivity : ComponentActivity() {
                         addLog("پورت Download Mode آماده شد (همانند Odin کامپیوتر: Handshake هنگام «شروع فلش» یا «خواندن PIT» انجام می‌شود تا قطع‌ووصل کابل نشست را قفل نکند).")
                         promoted = true
                         runOnUiThread {
-                            activeBinding = binding
-                            activeDownloadMode = downloader
-                            pitEntries = emptyList()
-                            statusMessage = "Download Mode آماده (Added!) — ${NativeUsbCore.describeDevice(device)}"
+                            if (usbConnectEpoch.get() == epoch) {
+                                activeBinding = binding
+                                activeDownloadMode = downloader
+                                pitEntries = emptyList()
+                                statusMessage = "Download Mode آماده (Added!) — ${NativeUsbCore.describeDevice(device)}"
+                            } else {
+                                Thread { runCatching { binding.close() } }.start()
+                            }
                         }
                     }
 
                     DetectedProtocol.SAMSUNG_AT_MODEM -> {
                         runOnUiThread {
-                            progressFraction = 0.60f
-                            progressLabel = "2/2 · Samsung AT Modem..."
+                            if (usbConnectEpoch.get() == epoch) {
+                                progressFraction = 0.60f
+                                progressLabel = "2/2 · Samsung AT Modem..."
+                            }
                         }
                         val modem = SamsungAtModemProtocol(binding)
                         val info = runCatching { modem.probeDeviceInfo { addLog(it) } }.getOrNull()
+                        if (usbConnectEpoch.get() != epoch) {
+                            binding.close()
+                            return@Thread
+                        }
                         promoted = true
                         val summary = listOfNotNull(
                             info?.model?.takeIf { it.isNotBlank() },
                             info?.cscCode?.takeIf { it.isNotBlank() }?.let { "CSC=$it" }
                         ).joinToString(" · ")
                         runOnUiThread {
-                            activeBinding = binding
-                            activeAtModem = modem
-                            samAtInfo = info
-                            statusMessage = "Samsung AT Modem — ${summary.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                            if (usbConnectEpoch.get() == epoch) {
+                                activeBinding = binding
+                                activeAtModem = modem
+                                samAtInfo = info
+                                statusMessage = "Samsung AT Modem — ${summary.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                            } else {
+                                Thread { runCatching { binding.close() } }.start()
+                            }
                         }
                     }
 
                     DetectedProtocol.ADB -> {
                         runOnUiThread {
-                            progressFraction = 0.60f
-                            progressLabel = "2/2 · ADB Auth..."
+                            if (usbConnectEpoch.get() == epoch) {
+                                progressFraction = 0.60f
+                                progressLabel = "2/2 · ADB Auth..."
+                            }
                         }
                         val adb = AdbProtocol(binding, filesDir)
                         val banner = adb.connectAndAuth { addLog(it) }
+                        if (usbConnectEpoch.get() != epoch) {
+                            binding.close()
+                            return@Thread
+                        }
                         val companionModem = if (binding.supportsSamsungAtModem && !adb.adbMode.equals("sideload", ignoreCase = true)) {
                             SamsungAtModemProtocol(binding)
                         } else {
@@ -697,29 +781,43 @@ class MainActivity : ComponentActivity() {
                         }
                         promoted = true
                         runOnUiThread {
-                            activeBinding = binding
-                            activeAdb = adb
-                            activeAtModem = companionModem
-                            adbModeState = adb.adbMode
-                            statusMessage = "ADB (${adb.adbMode}) — ${banner.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                            if (usbConnectEpoch.get() == epoch) {
+                                activeBinding = binding
+                                activeAdb = adb
+                                activeAtModem = companionModem
+                                adbModeState = adb.adbMode
+                                statusMessage = "ADB (${adb.adbMode}) — ${banner.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                            } else {
+                                Thread { runCatching { binding.close() } }.start()
+                            }
                         }
                     }
 
                     DetectedProtocol.FASTBOOT -> {
                         runOnUiThread {
-                            progressFraction = 0.60f
-                            progressLabel = "2/2 · Fastboot..."
+                            if (usbConnectEpoch.get() == epoch) {
+                                progressFraction = 0.60f
+                                progressLabel = "2/2 · Fastboot..."
+                            }
                         }
                         val fb = FastbootProtocol(binding)
                         val info = runCatching { fb.inspectVariables { addLog(it) } }.getOrNull()
+                        if (usbConnectEpoch.get() != epoch) {
+                            binding.close()
+                            return@Thread
+                        }
                         val prod = info?.product?.ifBlank { "" } ?: ""
                         addLog("Fastboot ready (product=${prod.ifBlank { "unknown" }}).")
                         promoted = true
                         runOnUiThread {
-                            activeBinding = binding
-                            activeFastboot = fb
-                            fastbootInfo = info
-                            statusMessage = "Fastboot — ${prod.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                            if (usbConnectEpoch.get() == epoch) {
+                                activeBinding = binding
+                                activeFastboot = fb
+                                fastbootInfo = info
+                                statusMessage = "Fastboot — ${prod.ifBlank { NativeUsbCore.describeDevice(device) }}"
+                            } else {
+                                Thread { runCatching { binding.close() } }.start()
+                            }
                         }
                     }
 
@@ -730,18 +828,28 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 if (!promoted) {
-                    pendingBinding?.close()
+                    runCatching { pendingBinding?.close() }
                 }
-                addLog("Connection error: ${e.message ?: "unknown"}")
-                runOnUiThread {
-                    isStatusError = true
-                    statusMessage = e.message ?: "USB connection error"
+                if (usbConnectEpoch.get() == epoch) {
+                    addLog("Connection error: ${e.message ?: "unknown"}")
+                    runOnUiThread {
+                        if (usbConnectEpoch.get() == epoch) {
+                            isStatusError = true
+                            statusMessage = e.message ?: "USB connection error"
+                        }
+                    }
                 }
             } finally {
+                if (usbConnectEpoch.get() == epoch) {
+                    isConnectingUsb = false
+                    connectingDeviceId = -1
+                }
                 runOnUiThread {
-                    isBusy = false
-                    progressFraction = 0f
-                    progressLabel = ""
+                    if (usbConnectEpoch.get() == epoch) {
+                        isBusy = false
+                        progressFraction = 0f
+                        progressLabel = ""
+                    }
                 }
             }
         }.start()
@@ -896,7 +1004,7 @@ class MainActivity : ComponentActivity() {
                 scope.launch {
                     resetOperationCancellation()
                     isBusy = true
-                    progressFraction = 0.01f
+                    progressFraction = 0f
                     progressLabel = s.recoveryBackupStartBtn
                     FlashForegroundService.update(
                         this@MainActivity,
@@ -1485,7 +1593,7 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         resetOperationCancellation()
                         isBusy = true
-                        progressFraction = 0.01f
+                        progressFraction = 0f
                         progressLabel = s.processing
                         FlashForegroundService.update(
                             this@MainActivity,
@@ -1571,7 +1679,7 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         resetOperationCancellation()
                         isBusy = true
-                        progressFraction = 0.01f
+                        progressFraction = 0f
                         progressLabel = s.flashAllUsbBtn(usbTargets.size)
                         multiTargetStatuses.clear()
                         usbTargets.forEach { dev ->

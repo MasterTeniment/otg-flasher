@@ -316,7 +316,11 @@ class UsbDownloadModeTransport(private val binding: UsbBinding) : DownloadModeTr
         var retriedInitialHalt = false
         while (sent < length) {
             val sliceLen = min(16384, length - sent)
-            val written = binding.connection.bulkTransfer(binding.epOut, data, sent, sliceLen, timeoutMs)
+            val written = if (sent == 0) {
+                binding.connection.bulkTransfer(binding.epOut, data, sliceLen, timeoutMs)
+            } else {
+                binding.connection.bulkTransfer(binding.epOut, data, sent, sliceLen, timeoutMs)
+            }
             if (written <= 0) {
                 if (sent == 0 && !retriedInitialHalt) {
                     retriedInitialHalt = true
@@ -815,6 +819,29 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
         return if (sb.isEmpty()) 0L else (sb.toString().toLongOrNull(8) ?: 0L)
     }
 
+    private fun openSeekableChannel(
+        resolver: ContentResolver,
+        uri: Uri,
+        testOffset: Long = 0L
+    ): Pair<android.os.ParcelFileDescriptor, FileInputStream>? {
+        val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
+        return try {
+            val fis = FileInputStream(pfd.fileDescriptor)
+            val ch = fis.channel
+            val len = ch.size()
+            if (len < 0L) {
+                fis.close()
+                pfd.close()
+                return null
+            }
+            ch.position(testOffset.coerceIn(0L, len))
+            pfd to fis
+        } catch (_: Exception) {
+            runCatching { pfd.close() }
+            null
+        }
+    }
+
     private fun extractPitBytesFromSlots(resolver: ContentResolver, slots: List<DownloadModeSlotInput>): ByteArray? {
         // Prefer non-HOME regular CSC first (standard Samsung firmware places *.pit inside CSC_*.tar.md5)
         val ordered = slots.sortedBy {
@@ -831,46 +858,73 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
                 return resolver.openInputStream(slot.uri)?.use { it.readBytes() }
             }
             if (!(lower.endsWith(".tar") || lower.endsWith(".tar.md5"))) continue
-            val pfd = runCatching { resolver.openFileDescriptor(slot.uri, "r") }.getOrNull() ?: continue
-            pfd.use { fd ->
-                FileInputStream(fd.fileDescriptor).use { fis ->
-                    val ch = fis.channel
-                    val fileLen = ch.size()
-                    val headerBuf = ByteBuffer.allocate(TAR_BLOCK)
-                    var offset = 0L
-                    while (offset + TAR_BLOCK <= fileLen) {
-                        ch.position(offset)
-                        headerBuf.clear()
-                        var read = 0
-                        while (read < TAR_BLOCK) {
-                            val r = ch.read(headerBuf)
-                            if (r <= 0) break
-                            read += r
+            val seekable = openSeekableChannel(resolver, slot.uri)
+            if (seekable != null) {
+                val (fd, fis) = seekable
+                fd.use {
+                    fis.use { stream ->
+                        val ch = stream.channel
+                        val fileLen = ch.size()
+                        val headerBuf = ByteBuffer.allocate(TAR_BLOCK)
+                        var offset = 0L
+                        while (offset + TAR_BLOCK <= fileLen) {
+                            ch.position(offset)
+                            headerBuf.clear()
+                            var read = 0
+                            while (read < TAR_BLOCK) {
+                                val r = ch.read(headerBuf)
+                                if (r <= 0) break
+                                read += r
+                            }
+                            if (read < TAR_BLOCK) break
+                            val header = headerBuf.array()
+                            if (header.all { it.toInt() == 0 }) break
+                            val memberName = readCString(header, 0, 100).removePrefix("./")
+                            val memberSize = parseTarSize(header, 124, 12)
+                            val typeFlag = header[156].toInt() and 0xFF
+                            val dataStart = offset + TAR_BLOCK
+                            val nextOffset = dataStart + memberSize + tarPadding(memberSize)
+                            if (memberName.isEmpty()) break
+                            if (memberSize in 29L..(1024L * 1024L) &&
+                                (typeFlag == 0 || typeFlag == '0'.code) &&
+                                memberName.lowercase().endsWith(".pit")
+                            ) {
+                                val pitBuf = ByteArray(memberSize.toInt())
+                                ch.position(dataStart)
+                                val bb = ByteBuffer.wrap(pitBuf)
+                                while (bb.hasRemaining()) {
+                                    val r = ch.read(bb)
+                                    if (r <= 0) break
+                                }
+                                return pitBuf
+                            }
+                            if (nextOffset <= offset) break
+                            offset = nextOffset
                         }
-                        if (read < TAR_BLOCK) break
-                        val header = headerBuf.array()
-                        if (header.all { it.toInt() == 0 }) break
+                    }
+                }
+            } else {
+                resolver.openInputStream(slot.uri)?.use { rawIn ->
+                    val input = BufferedInputStream(rawIn, 256 * 1024)
+                    val header = ByteArray(TAR_BLOCK)
+                    while (true) {
+                        val read = readFully(input, header, TAR_BLOCK)
+                        if (read < TAR_BLOCK || header.all { it.toInt() == 0 }) break
                         val memberName = readCString(header, 0, 100).removePrefix("./")
                         val memberSize = parseTarSize(header, 124, 12)
                         val typeFlag = header[156].toInt() and 0xFF
-                        val dataStart = offset + TAR_BLOCK
-                        val nextOffset = dataStart + memberSize + tarPadding(memberSize)
+                        val pad = tarPadding(memberSize)
                         if (memberName.isEmpty()) break
                         if (memberSize in 29L..(1024L * 1024L) &&
                             (typeFlag == 0 || typeFlag == '0'.code) &&
                             memberName.lowercase().endsWith(".pit")
                         ) {
                             val pitBuf = ByteArray(memberSize.toInt())
-                            ch.position(dataStart)
-                            val bb = ByteBuffer.wrap(pitBuf)
-                            while (bb.hasRemaining()) {
-                                val r = ch.read(bb)
-                                if (r <= 0) break
-                            }
-                            return pitBuf
+                            val got = readFully(input, pitBuf, pitBuf.size)
+                            return if (got == pitBuf.size) pitBuf else pitBuf.copyOf(got)
                         }
-                        if (nextOffset <= offset) break
-                        offset = nextOffset
+                        if (memberSize > 0L) skipExact(input, memberSize)
+                        if (pad > 0) skipExact(input, pad)
                     }
                 }
             }
@@ -890,10 +944,15 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
     ) {
         if (!slot.fileName.lowercase().endsWith(".tar.md5")) return
         if (isCancelled()) throw CancellationException("بررسی/فلش توسط کاربر لغو شد.")
-        val pfd = runCatching { resolver.openFileDescriptor(slot.uri, "r") }.getOrNull() ?: return
-        pfd.use { fd ->
-            FileInputStream(fd.fileDescriptor).use { fis ->
-                val ch = fis.channel
+        val seekable = openSeekableChannel(resolver, slot.uri)
+        if (seekable == null) {
+            onLog("[${slot.slotKey}] هشدار: دسترسی تصادفی (Seek) به ${slot.fileName} توسط ارائه‌دهنده فایل مجاز نیست؛ بررسی MD5 رد شد.")
+            return
+        }
+        val (fd, fis) = seekable
+        fd.use {
+            fis.use { stream ->
+                val ch = stream.channel
                 val fileLen = ch.size()
                 if (fileLen <= 1024L) return
 
@@ -923,7 +982,7 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
                 while (remaining > 0L) {
                     if (isCancelled()) throw CancellationException("بررسی MD5 توسط کاربر لغو شد.")
                     val want = min(buf.size.toLong(), remaining).toInt()
-                    val r = fis.read(buf, 0, want)
+                    val r = stream.read(buf, 0, want)
                     if (r <= 0) break
                     md.update(buf, 0, r)
                     remaining -= r
@@ -955,11 +1014,12 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
             val lower = slot.fileName.lowercase()
             val isTar = lower.endsWith(".tar") || lower.endsWith(".tar.md5")
 
-            val pfd = runCatching { resolver.openFileDescriptor(slot.uri, "r") }.getOrNull()
-            if (pfd != null) {
-                pfd.use { fd ->
-                    FileInputStream(fd.fileDescriptor).use { fis ->
-                        val ch = fis.channel
+            val seekable = openSeekableChannel(resolver, slot.uri)
+            if (seekable != null) {
+                val (fd, fis) = seekable
+                fd.use {
+                    fis.use { stream ->
+                        val ch = stream.channel
                         val fileLen = ch.size()
                         if (isTar) {
                             val headerBuf = ByteBuffer.allocate(TAR_BLOCK)
@@ -1260,12 +1320,13 @@ class DownloadModeProtocol(private val transport: DownloadModeTransport) {
                 "شروع فلش ${item.memberName} ← $label (ID=#${pitEntry.partitionId}, DevType=${pitEntry.deviceType}, BinType=${pitEntry.binaryType}, حجم=${"%.2f".format(Locale.US, item.uncompressedSize / (1024.0 * 1024.0))} MB)..."
             )
 
-            val pfd = runCatching { resolver.openFileDescriptor(item.slot.uri, "r") }.getOrNull()
-            if (pfd != null) {
-                pfd.use { fd ->
-                    FileInputStream(fd.fileDescriptor).use { fis ->
-                        fis.channel.position(item.dataOffset)
-                        val buffered = BufferedInputStream(fis, 256 * 1024)
+            val seekable = openSeekableChannel(resolver, item.slot.uri, item.dataOffset)
+            if (seekable != null) {
+                val (fd, fis) = seekable
+                fd.use {
+                    fis.use { stream ->
+                        stream.channel.position(item.dataOffset)
+                        val buffered = BufferedInputStream(stream, 256 * 1024)
                         val bounded = BoundedInputStream(buffered, item.tarDataSize)
                         val payloadStream: InputStream = if (item.isLz4) Lz4FrameInputStream(bounded) else bounded
                         flashSinglePartition(

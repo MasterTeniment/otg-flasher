@@ -78,7 +78,11 @@ class AdbProtocol(
         var sent = 0
         while (sent < payload.size) {
             val slice = min(ANDROID_USBFS_MAX_CHUNK, payload.size - sent)
-            val pOut = binding.connection.bulkTransfer(binding.epOut, payload, sent, slice, 15000)
+            val pOut = if (sent == 0) {
+                binding.connection.bulkTransfer(binding.epOut, payload, slice, 15000)
+            } else {
+                binding.connection.bulkTransfer(binding.epOut, payload, sent, slice, 15000)
+            }
             if (pOut <= 0) throw IllegalStateException("خطای ارسال داده ADB ($pOut در بایت $sent/${payload.size})")
             sent += pOut
         }
@@ -109,7 +113,7 @@ class AdbProtocol(
             if (remaining <= 0) {
                 throw IllegalStateException("Timeout دریافت پاسخ ADB (-1)")
             }
-            val sliceTimeout = min(remaining, 1500)
+            val sliceTimeout = min(remaining, 4000)
             val tmp = ByteArray(readUnit)
             val n = binding.connection.bulkTransfer(binding.epIn, tmp, tmp.size, sliceTimeout)
             if (n < 0) {
@@ -142,8 +146,13 @@ class AdbProtocol(
         val cmd = header.getInt(0)
         val arg0 = header.getInt(4)
         val arg1 = header.getInt(8)
-        val len = header.getInt(12).coerceIn(0, MAX_RX_PACKET)
-        val payload = if (len > 0) readExact(len, timeoutMs, isCancelled) else ByteArray(0)
+        val rawLen = header.getInt(12)
+        val magic = header.getInt(20)
+        if (magic != (cmd xor -1) || rawLen < 0 || rawLen > MAX_RX_PACKET) {
+            rxQueue.clear()
+            throw IllegalStateException("خطای همگام‌سازی بسته ADB (cmd=0x%08X, len=$rawLen). کابل را جدا و مجدد متصل کنید.".format(cmd))
+        }
+        val payload = if (rawLen > 0) readExact(rawLen, timeoutMs, isCancelled) else ByteArray(0)
         return Packet(cmd, arg0, arg1, payload)
     }
 
@@ -235,7 +244,7 @@ class AdbProtocol(
         val (pub, priv) = loadOrCreateKeyPair()
 
         onLog("ارسال CNXN به adbd گوشی مقصد...")
-        sendPacket(A_CNXN, VERSION, MAX_DATA, "host::features=cmd,shell_v2\u0000".toByteArray(Charsets.US_ASCII))
+        sendPacket(A_CNXN, VERSION, MAX_DATA, "host::\u0000".toByteArray(Charsets.US_ASCII))
 
         var sentSig = false
         for (i in 0 until 8) {
@@ -745,7 +754,10 @@ class AdbProtocol(
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
         val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "otg_flash.zip" }
         val targetPath = runCatching {
-            val checkSd = shell("ls -d /sdcard >/dev/null 2>&1 && mkdir -p /sdcard/OTG_Flash && echo OK")
+            val checkSd = shell(
+                "if [ -d /sdcard ] && (mkdir -p /sdcard/OTG_Flash 2>/dev/null || [ -d /sdcard/OTG_Flash ]) && (touch /sdcard/OTG_Flash/.wtest 2>/dev/null && rm -f /sdcard/OTG_Flash/.wtest 2>/dev/null); then echo OK; fi",
+                timeoutMs = 8000
+            )
             if (checkSd.contains("OK")) "/sdcard/OTG_Flash/$safeName" else "/tmp/$safeName"
         }.getOrDefault("/tmp/$safeName")
 
@@ -934,8 +946,17 @@ class AdbProtocol(
         val buf = ByteArray(blockSize)
 
         try {
-            val fis = pfd?.let { FileInputStream(it.fileDescriptor) }
-            val channel = fis?.channel
+            var fis = pfd?.let { FileInputStream(it.fileDescriptor) }
+            var channel = fis?.channel
+            var channelSeekable = channel != null && runCatching {
+                channel.position(0L)
+                true
+            }.getOrDefault(false)
+            if (!channelSeekable) {
+                runCatching { fis?.close() }
+                fis = null
+                channel = null
+            }
             try {
                 while (true) {
                     if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
@@ -954,17 +975,25 @@ class AdbProtocol(
                         ?: throw IllegalStateException("پیام نامعتبر از Sideload ریکاوری: $msg")
                     val offset = blockIdx * blockSize.toLong()
                     val want = min(blockSize.toLong(), maxOf(0L, fileSize - offset)).toInt()
-                    val payload: ByteArray
-                    if (fis != null && channel != null) {
-                        channel.position(offset)
-                        var readTotal = 0
-                        while (readTotal < want) {
-                            val r = fis.read(buf, readTotal, want - readTotal)
-                            if (r <= 0) break
-                            readTotal += r
+                    var payload: ByteArray? = null
+                    if (channelSeekable && fis != null && channel != null) {
+                        val seekRead = runCatching {
+                            channel.position(offset)
+                            var readTotal = 0
+                            while (readTotal < want) {
+                                val r = fis.read(buf, readTotal, want - readTotal)
+                                if (r <= 0) break
+                                readTotal += r
+                            }
+                            if (readTotal == buf.size) buf.copyOf() else buf.copyOf(readTotal)
+                        }.getOrNull()
+                        if (seekRead != null) {
+                            payload = seekRead
+                        } else {
+                            channelSeekable = false
                         }
-                        payload = if (readTotal == buf.size) buf.copyOf() else buf.copyOf(readTotal)
-                    } else {
+                    }
+                    if (payload == null) {
                         payload = resolver.openInputStream(uri)?.use { stream ->
                             var skipped = 0L
                             while (skipped < offset) {
