@@ -523,7 +523,7 @@ class MainActivity : ComponentActivity() {
     private fun collectTargetSpecs(): List<String> {
         val lines = mutableListOf<String>()
         activeBinding?.let { b ->
-            lines.add("Active USB Session: ${b.protocol} · Driver=${b.driverProfile.driverLabel} (${b.driverProfile.vidPidTag})")
+            lines.add("Active USB Session: ${b.protocol} · Driver=${b.driverProfile.driverLabel} (${b.driverProfile.vendorName} · ${NativeUsbCore.describeDevice(b.device)})")
         }
         activeDownloadMode?.let { dl ->
             val transport = if (dl.isWireless) "Wi-Fi TCP Wireless" else "USB OTG"
