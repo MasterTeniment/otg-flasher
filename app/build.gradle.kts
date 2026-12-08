@@ -12,8 +12,8 @@ android {
         applicationId = "com.otgflashtool.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 34
-        versionName = "3.2.10"
+        versionCode = 35
+        versionName = "3.2.11"
     }
 
     signingConfigs {
