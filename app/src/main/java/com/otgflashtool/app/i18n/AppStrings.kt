@@ -245,12 +245,16 @@ interface UiStrings {
     val logsCopiedMsg: String
     val bugReportBtn: String
     val bugReportDialogTitle: String
+    val bugReportAutoSpecsTitle: String
     val bugReportDescLabel: String
     val bugReportDescHint: String
     val bugReportSendEmailBtn: String
     val bugReportCopyBtn: String
     val bugReportGithubBtn: String
     val bugReportCopiedMsg: String
+    val hostSpecsCardTitle: String
+    val hostSpecsCopyBtn: String
+    val hostSpecsCopiedMsg: String
     // About & Settings tab & Non-intrusive Update Checker
     val settingsCardTitle: String
     val settingsLangLabel: String
@@ -582,12 +586,16 @@ object AppStrings {
         override val logsCopiedMsg = "گزارش در حافظه کپی شد"
         override val bugReportBtn = "ارسال باگ و لاگ"
         override val bugReportDialogTitle = "ارسال گزارش باگ و لاگ به توسعه‌دهنده"
-        override val bugReportDescLabel = "توضیح مشکل (مدل گوشی مبدا/مقصد و خطا)"
-        override val bugReportDescHint = "مثلاً: روی سامسونگ SM-A300H داخل TWRP خطا گرفتم..."
+        override val bugReportAutoSpecsTitle = "مشخصات خودکار استخراج‌شده گوشی مبدا و مقصد (ضمیمه گزارش):"
+        override val bugReportDescLabel = "توضیح مشکل (اختیاری — مشخصات گوشی خودکار ضمیمه می‌شود)"
+        override val bugReportDescHint = "فقط توضیح دهید چه اتفاقی افتاد (مدل گوشی، اندروید، ABI و لاگ‌ها خودکار ثبت شده‌اند)..."
         override val bugReportSendEmailBtn = "ارسال با ایمیل"
         override val bugReportCopyBtn = "کپی گزارش کامل"
         override val bugReportGithubBtn = "ثبت در GitHub"
         override val bugReportCopiedMsg = "گزارش کامل باگ در حافظه کپی شد"
+        override val hostSpecsCardTitle = "مشخصات سخت‌افزاری و سیستمی این گوشی (Host)"
+        override val hostSpecsCopyBtn = "کپی مشخصات گوشی و USB"
+        override val hostSpecsCopiedMsg = "مشخصات کامل گوشی مبدا و دستگاه‌های USB در حافظه کپی شد"
         override val settingsCardTitle = "تنظیمات زبان (Language)"
         override val settingsLangLabel = "زبان رابط کاربری برنامه را انتخاب کنید:"
         override val updateCardTitle = "بررسی نسخه جدید (غیرمزاحم و اختیاری)"
@@ -920,12 +928,16 @@ object AppStrings {
         override val logsCopiedMsg = "Logs copied to clipboard"
         override val bugReportBtn = "Send Bug / Logs"
         override val bugReportDialogTitle = "Send Bug Report & USB Logs to Developer"
-        override val bugReportDescLabel = "Describe the issue (host/target models & error)"
-        override val bugReportDescHint = "e.g. Samsung SM-A300H in TWRP failed while sideloading..."
+        override val bugReportAutoSpecsTitle = "Auto-Detected Host & Target Specs (Included in Report):"
+        override val bugReportDescLabel = "Describe the issue (optional — device specs auto-attached)"
+        override val bugReportDescHint = "Briefly describe what happened (phone model, OS, ABI, USB & logs are attached automatically)..."
         override val bugReportSendEmailBtn = "Send via Email"
         override val bugReportCopyBtn = "Copy Full Report"
         override val bugReportGithubBtn = "Open GitHub Issue"
         override val bugReportCopiedMsg = "Full diagnostic report copied to clipboard"
+        override val hostSpecsCardTitle = "Auto-Detected Host & USB Device Specs"
+        override val hostSpecsCopyBtn = "Copy Device & USB Specs"
+        override val hostSpecsCopiedMsg = "Full host & connected USB device specs copied to clipboard"
         override val settingsCardTitle = "Language Settings / تنظیمات زبان"
         override val settingsLangLabel = "Choose interface language:"
         override val updateCardTitle = "App Updates (Non-Intrusive & Optional)"

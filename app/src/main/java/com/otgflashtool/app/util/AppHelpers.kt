@@ -1,6 +1,9 @@
 package com.otgflashtool.app.util
 
+import android.app.ActivityManager
 import android.content.ContentResolver
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
@@ -8,6 +11,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.TimeZone
 
 data class UpdateCheckResult(
     val currentVersion: String,
@@ -206,25 +210,110 @@ object SafTreeBrowser {
     }
 }
 
+object DeviceSpecsCollector {
+    fun collectHostSpecs(context: Context?, hasUsbHost: Boolean? = null): List<String> {
+        val lines = mutableListOf<String>()
+        val manufacturer = Build.MANUFACTURER.orEmpty().trim()
+        val brand = Build.BRAND.orEmpty().trim()
+        val brandPart = if (brand.isNotBlank() && !brand.equals(manufacturer, ignoreCase = true)) " [$brand]" else ""
+        lines.add("Host Model: $manufacturer$brandPart ${Build.MODEL} (device=${Build.DEVICE}, product=${Build.PRODUCT})")
+        lines.add("Hardware / Board: ${Build.HARDWARE} / ${Build.BOARD}")
+
+        val patch = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Build.VERSION.SECURITY_PATCH.orEmpty().ifBlank { "unknown" }
+        } else {
+            "N/A"
+        }
+        lines.add("Android OS: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) · Security Patch: $patch")
+        lines.add("Build ID / Display: ${Build.DISPLAY} (${Build.ID})")
+        lines.add("Build Fingerprint: ${Build.FINGERPRINT}")
+
+        val abis = runCatching { Build.SUPPORTED_ABIS.joinToString(", ") }.getOrDefault("unknown")
+        val primaryAbi = runCatching { Build.SUPPORTED_ABIS.firstOrNull().orEmpty() }.getOrDefault("")
+        val abiNote = if (primaryAbi == "armeabi-v7a") " (32-bit ART)" else if (primaryAbi == "arm64-v8a") " (64-bit ART)" else ""
+        lines.add("ABIs: $abis$abiNote · CPU Cores: ${Runtime.getRuntime().availableProcessors()}")
+
+        val kernel = runCatching { System.getProperty("os.version").orEmpty() }.getOrDefault("")
+        if (kernel.isNotBlank()) {
+            lines.add("Kernel: $kernel")
+        }
+
+        if (context != null) {
+            runCatching {
+                val pm = context.packageManager
+                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(context.packageName, 0)
+                }
+                val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pkgInfo.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    pkgInfo.versionCode.toLong()
+                }
+                lines.add("Package: ${context.packageName} · vName=${pkgInfo.versionName} (code=$vCode)")
+            }
+
+            runCatching {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                if (am != null) {
+                    val mi = ActivityManager.MemoryInfo()
+                    am.getMemoryInfo(mi)
+                    val totalMb = mi.totalMem / (1024L * 1024L)
+                    val availMb = mi.availMem / (1024L * 1024L)
+                    lines.add("RAM: ${availMb} MB free / ${totalMb} MB total (lowMemory=${mi.lowMemory})")
+                }
+            }
+
+            val usbHostSupported = hasUsbHost ?: runCatching {
+                context.packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
+            }.getOrDefault(false)
+            lines.add("USB OTG Host Supported: $usbHostSupported")
+        } else if (hasUsbHost != null) {
+            lines.add("USB OTG Host Supported: $hasUsbHost")
+        }
+
+        val localeTag = runCatching { Locale.getDefault().toLanguageTag() }.getOrDefault(Locale.getDefault().toString())
+        val tz = runCatching { TimeZone.getDefault().id }.getOrDefault("unknown")
+        lines.add("Locale / TimeZone: $localeTag · $tz")
+        return lines
+    }
+
+    fun collectHostSummaryText(context: Context?, hasUsbHost: Boolean? = null): String =
+        collectHostSpecs(context, hasUsbHost).joinToString("\n")
+}
+
 object BugReportBuilder {
     fun buildReport(
         appVersion: String,
-        hasUsbHost: Boolean,
+        hostSpecs: List<String>,
+        targetSpecs: List<String>,
         attachedSummary: List<String>,
         userNote: String,
         logs: List<String>,
         lastCrashTrace: String = ""
     ): String {
-        val recentLogs = logs.take(90).joinToString("\n").ifBlank { "(No logs recorded)" }
+        val recentLogs = logs.take(120).joinToString("\n").ifBlank { "(No logs recorded)" }
+        val hostText = if (hostSpecs.isEmpty()) {
+            "Host Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})\nAndroid OS: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+        } else {
+            hostSpecs.joinToString("\n")
+        }
+        val targetText = if (targetSpecs.isEmpty()) "None connected" else targetSpecs.joinToString("\n")
         val devicesText = if (attachedSummary.isEmpty()) "None" else attachedSummary.joinToString("\n  - ", prefix = "\n  - ")
         val noteClean = userNote.trim().ifBlank { "(No extra note provided)" }
 
         return buildString {
             appendLine("=== OTG FlashTool Diagnostic & Bug Report ===")
             appendLine("App Version: $appVersion")
-            appendLine("Host Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
-            appendLine("Android OS: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
-            appendLine("USB Host Supported: $hasUsbHost")
+            appendLine()
+            appendLine("--- Auto-Detected Host Device Specs ---")
+            appendLine(hostText)
+            appendLine()
+            appendLine("--- Auto-Detected Target / Active Session Specs ---")
+            appendLine(targetText)
             appendLine("Attached USB Devices: $devicesText")
             if (lastCrashTrace.isNotBlank()) {
                 appendLine()

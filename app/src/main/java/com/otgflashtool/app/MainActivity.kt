@@ -137,6 +137,7 @@ import com.otgflashtool.app.usb.DetectedProtocol
 import com.otgflashtool.app.usb.NativeUsbCore
 import com.otgflashtool.app.usb.UsbBinding
 import com.otgflashtool.app.util.BugReportBuilder
+import com.otgflashtool.app.util.DeviceSpecsCollector
 import com.otgflashtool.app.util.SafTreeBrowser
 import com.otgflashtool.app.util.SafTreeFileEntry
 import com.otgflashtool.app.util.UpdateCheckResult
@@ -170,7 +171,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.11"
+private const val APP_VERSION_LABEL = "v3.2.12"
 
 data class PickedFile(
     val uri: Uri,
@@ -258,11 +259,11 @@ class MainActivity : ComponentActivity() {
         override fun uncaughtException(thread: Thread, throwable: Throwable) {
             runCatching {
                 val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                val hostSpecs = DeviceSpecsCollector.collectHostSpecs(appContext)
                 val report = buildString {
                     appendLine("Version: $APP_VERSION_LABEL")
-                    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
-                    appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
                     appendLine("Time: $ts · Thread: ${thread.name}")
+                    hostSpecs.forEach { appendLine(it) }
                     appendLine()
                     appendLine(throwable.stackTraceToString().take(8000))
                 }
@@ -396,7 +397,9 @@ class MainActivity : ComponentActivity() {
             addLog("⚠️ گزارش خطای اجرای قبلی بازیابی شد (در پنجره بازیابی قابل کپی و ارسال است).")
         }
         addLog("OTG FlashTool $APP_VERSION_LABEL ready (USB Host API · SAF · ForegroundService · Loke v2/v3 · ADB/Fastboot).")
-        addLog("Host: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}) · USB Host=$hasUsbHostFeature")
+        DeviceSpecsCollector.collectHostSpecs(this, hasUsbHostFeature).forEach { specLine ->
+            addLog("Spec | $specLine")
+        }
         refreshUsbDevices()
 
         extractUsbDevice(intent)?.let { attached ->
@@ -517,6 +520,60 @@ class MainActivity : ComponentActivity() {
         }.start()
     }
 
+    private fun collectTargetSpecs(): List<String> {
+        val lines = mutableListOf<String>()
+        activeBinding?.let { b ->
+            lines.add("Active USB Session: ${b.protocol} · Driver=${b.driverProfile.driverLabel} (${b.driverProfile.vidPidTag})")
+        }
+        activeDownloadMode?.let { dl ->
+            val transport = if (dl.isWireless) "Wi-Fi TCP Wireless" else "USB OTG"
+            lines.add("Download Mode: $transport · PIT entries=${pitEntries.size}")
+        }
+        activeAdb?.let { adb ->
+            lines.add("ADB Mode: ${adbModeState.ifBlank { adb.adbMode }} · Banner=${adb.banner.ifBlank { "none" }}")
+        }
+        fastbootInfo?.let { fb ->
+            lines.add(
+                "Fastboot Target: product=${fb.product.ifBlank { "?" }}, slot=${fb.currentSlot.ifBlank { "?" }}, " +
+                    "fastbootd=${fb.isUserspace.ifBlank { "?" }}, unlocked=${fb.unlocked.ifBlank { "?" }}, " +
+                    "bootloader=${fb.bootloaderVersion.ifBlank { "?" }}"
+            )
+        }
+        samAtInfo?.let { sam ->
+            lines.add(
+                "Samsung AT Target: model=${sam.model.ifBlank { "?" }}, pda=${sam.pdaVersion.ifBlank { "?" }}, " +
+                    "csc=${sam.cscCode.ifBlank { "?" }}, preconfg=${sam.currentPreconfg.ifBlank { "?" }}"
+            )
+        }
+        if (attachedDevices.isNotEmpty()) {
+            attachedDevices.forEachIndexed { idx, dev ->
+                val proto = NativeUsbCore.detectProtocol(dev)
+                val driver = NativeUsbCore.describeDriver(dev)
+                val mfg = runCatching { dev.manufacturerName.orEmpty() }.getOrDefault("")
+                val prod = runCatching { dev.productName.orEmpty() }.getOrDefault("")
+                val cfgCount = runCatching { dev.configurationCount }.getOrDefault(1)
+                lines.add(
+                    "USB[$idx]: ${NativeUsbCore.describeDevice(dev)} (mfg=$mfg, prod=$prod, " +
+                        "ifaces=${dev.interfaceCount}, cfgs=$cfgCount, proto=$proto, driver=${driver.driverLabel})"
+                )
+            }
+        }
+        return lines
+    }
+
+    private fun buildAutoSpecsPreview(): String = buildString {
+        appendLine("[Host Phone]")
+        DeviceSpecsCollector.collectHostSpecs(this@MainActivity, hasUsbHostFeature).forEach { appendLine(it) }
+        val targetLines = collectTargetSpecs()
+        appendLine()
+        appendLine("[Target / USB OTG]")
+        if (targetLines.isEmpty()) {
+            appendLine("No target USB device attached right now")
+        } else {
+            targetLines.forEach { appendLine(it) }
+        }
+    }.trimEnd()
+
     private fun buildDiagnosticReport(userNote: String): String {
         val attachedSummary = attachedDevices.map { dev ->
             val proto = NativeUsbCore.detectProtocol(dev)
@@ -525,7 +582,8 @@ class MainActivity : ComponentActivity() {
         }
         return BugReportBuilder.buildReport(
             appVersion = APP_VERSION_LABEL,
-            hasUsbHost = hasUsbHostFeature,
+            hostSpecs = DeviceSpecsCollector.collectHostSpecs(this, hasUsbHostFeature),
+            targetSpecs = collectTargetSpecs(),
             attachedSummary = attachedSummary,
             userNote = userNote,
             logs = logs.toList(),
@@ -1491,6 +1549,7 @@ class MainActivity : ComponentActivity() {
         if (showBugReportDialog) {
             BugReportDialog(
                 s = s,
+                autoSpecsPreview = buildAutoSpecsPreview(),
                 userNote = bugReportNote,
                 onUserNoteChange = { bugReportNote = it },
                 onSendEmail = {
@@ -5680,7 +5739,14 @@ class MainActivity : ComponentActivity() {
                     }
                     OutlinedButton(
                         onClick = {
-                            copyTextToClipboard("OTG FlashTool Logs", logs.joinToString("\n"), s.logsCopiedMsg)
+                            val fullText = buildString {
+                                appendLine("=== OTG FlashTool Logs ($APP_VERSION_LABEL) ===")
+                                appendLine(buildAutoSpecsPreview())
+                                appendLine()
+                                appendLine("=== Live Logs ===")
+                                appendLine(logs.joinToString("\n"))
+                            }
+                            copyTextToClipboard("OTG FlashTool Logs", fullText, s.logsCopiedMsg)
                         },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                     ) {
@@ -5722,6 +5788,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun BugReportDialog(
         s: UiStrings,
+        autoSpecsPreview: String,
         userNote: String,
         onUserNoteChange: (String) -> Unit,
         onSendEmail: () -> Unit,
@@ -5754,13 +5821,36 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    Text(
+                        text = s.bugReportAutoSpecsTitle,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF34D399)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(118.dp)
+                            .background(Color(0xFF020617), RoundedCornerShape(10.dp))
+                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = autoSpecsPreview,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = Color(0xFF93C5FD),
+                            lineHeight = 14.sp
+                        )
+                    }
                     OutlinedTextField(
                         value = userNote,
                         onValueChange = onUserNoteChange,
                         label = { Text(s.bugReportDescLabel, fontSize = 11.sp) },
                         placeholder = { Text(s.bugReportDescHint, fontSize = 11.sp) },
-                        minLines = 3,
-                        maxLines = 5,
+                        minLines = 2,
+                        maxLines = 4,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedButton(
@@ -6109,6 +6199,51 @@ class MainActivity : ComponentActivity() {
                     Text(text = s.aboutTitle, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Color.White)
                     Text(text = s.aboutVersionLine(APP_VERSION_LABEL), fontSize = 12.sp, color = Color(0xFF60A5FA))
                     Text(text = s.aboutDesc, fontSize = 12.sp, color = Color(0xFFCBD5E1), lineHeight = 19.sp)
+                }
+            }
+
+            // Auto-Detected Host & USB Device Specs Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val specsPreview = buildAutoSpecsPreview()
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = s.hostSpecsCardTitle,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = Color.White
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF020617), RoundedCornerShape(10.dp))
+                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = specsPreview,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = Color(0xFF93C5FD),
+                            lineHeight = 15.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            copyTextToClipboard("OTG FlashTool Device Specs", specsPreview, s.hostSpecsCopiedMsg)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(s.hostSpecsCopyBtn, fontSize = 12.sp)
+                    }
                 }
             }
 
