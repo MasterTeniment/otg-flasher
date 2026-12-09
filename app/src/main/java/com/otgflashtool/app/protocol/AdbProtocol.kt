@@ -812,6 +812,7 @@ class AdbProtocol(
     private data class RecoveryEnvironment(
         val flavor: String,
         val hasTwrpCli: Boolean,
+        val twrpBin: String,
         val supportsOrs: Boolean,
         val supportsExtendedCmd: Boolean,
         val supportsAospCmd: Boolean,
@@ -826,21 +827,45 @@ class AdbProtocol(
     private fun detectRecoveryEnvironment(onLog: (String) -> Unit): RecoveryEnvironment {
         val probe = """
             FLAVOR=""
-            LOG_HEAD=${'$'}(cat /tmp/recovery.log 2>/dev/null | head -n 45 | tr '\n' ' ')
+            LOG_HEAD=${'$'}(head -n 60 /tmp/recovery.log 2>/dev/null | tr '\n' ' ')
+            TWRP_BIN=""
+            if [ -x /sbin/twrp ]; then
+              TWRP_BIN="/sbin/twrp"
+            elif [ -x /system/bin/twrp ]; then
+              TWRP_BIN="/system/bin/twrp"
+            elif [ -x /vendor/bin/twrp ]; then
+              TWRP_BIN="/vendor/bin/twrp"
+            elif command -v twrp >/dev/null 2>&1; then
+              TWRP_BIN="twrp"
+            elif which twrp >/dev/null 2>&1; then
+              TWRP_BIN="twrp"
+            fi
             TWRP_CLI=0
-            if [ -x /sbin/twrp ] || [ -x /system/bin/twrp ] || command -v twrp >/dev/null 2>&1; then TWRP_CLI=1; fi
+            if [ -n "${'$'}TWRP_BIN" ]; then
+              TWRP_CLI=1
+            fi
             HAS_ORS=0
-            if [ "${'$'}TWRP_CLI" = "1" ] || [ -x /sbin/openrecoveryscript ] || grep -qi 'openrecoveryscript' /sbin/recovery /tmp/recovery.log 2>/dev/null; then HAS_ORS=1; fi
+            if [ "${'$'}TWRP_CLI" = "1" ] || [ -x /sbin/openrecoveryscript ] || grep -qi 'openrecoveryscript' /sbin/recovery /tmp/recovery.log 2>/dev/null; then
+              HAS_ORS=1
+            fi
             HAS_EXT=0
-            if grep -qi 'extendedcommand' /sbin/recovery 2>/dev/null || [ -e /sbin/nandroid ] || [ -e /sbin/killrecovery.sh ]; then HAS_EXT=1; fi
+            if grep -qi 'extendedcommand' /sbin/recovery 2>/dev/null || [ -e /sbin/nandroid ] || [ -e /sbin/killrecovery.sh ]; then
+              HAS_EXT=1
+            fi
             HAS_AOSP=0
-            if grep -qi 'update_package' /sbin/recovery 2>/dev/null || [ -d /cache/recovery ]; then HAS_AOSP=1; fi
+            if grep -qi 'update_package' /sbin/recovery 2>/dev/null || [ -d /cache/recovery ]; then
+              HAS_AOSP=1
+            fi
 
-            if [ -n "${'$'}(getprop ro.orangefox.version 2>/dev/null)" ] || echo "${'$'}LOG_HEAD" | grep -qi 'OrangeFox'; then
+            PROP_ORX=${'$'}(getprop ro.orangefox.version 2>/dev/null || true)
+            PROP_PBRP=${'$'}(getprop ro.pbrp.version 2>/dev/null || true)
+            PROP_SHRP=${'$'}(getprop ro.shrp.version 2>/dev/null || true)
+
+            if [ -n "${'$'}PROP_ORX" ] || echo "${'$'}LOG_HEAD" | grep -qi 'OrangeFox'; then
               FLAVOR="OrangeFox"
-            elif [ -n "${'$'}(getprop ro.pbrp.version 2>/dev/null)" ] || echo "${'$'}LOG_HEAD" | grep -qiE 'PitchBlack|PBRP'; then
+            elif [ -n "${'$'}PROP_PBRP" ] || echo "${'$'}LOG_HEAD" | grep -qi -e 'PitchBlack' -e 'PBRP'; then
               FLAVOR="PitchBlack (PBRP)"
-            elif [ -n "${'$'}(getprop ro.shrp.version 2>/dev/null)" ] || echo "${'$'}LOG_HEAD" | grep -qiE 'SkyHawk|SHRP'; then
+            elif [ -n "${'$'}PROP_SHRP" ] || echo "${'$'}LOG_HEAD" | grep -qi -e 'SkyHawk' -e 'SHRP'; then
               FLAVOR="SkyHawk (SHRP)"
             elif echo "${'$'}LOG_HEAD" | grep -qi 'RedWolf'; then
               FLAVOR="RedWolf (RWRP)"
@@ -850,9 +875,9 @@ class AdbProtocol(
               FLAVOR="OrangeWolf"
             elif echo "${'$'}LOG_HEAD" | grep -qi 'PhilZ'; then
               FLAVOR="PhilZ Touch (CWM)"
-            elif echo "${'$'}LOG_HEAD" | grep -qiE 'Carliv|CTR'; then
+            elif echo "${'$'}LOG_HEAD" | grep -qi -e 'Carliv' -e 'CTR'; then
               FLAVOR="Carliv Touch (CTR)"
-            elif echo "${'$'}LOG_HEAD" | grep -qiE 'ClockworkMod|CWM-based'; then
+            elif echo "${'$'}LOG_HEAD" | grep -qi -e 'ClockworkMod' -e 'CWM-based'; then
               FLAVOR="ClockworkMod (CWM)"
             elif echo "${'$'}LOG_HEAD" | grep -qi '4EXT'; then
               FLAVOR="4EXT Recovery"
@@ -876,19 +901,37 @@ class AdbProtocol(
               FLAVOR="AOSP / Minimal Recovery"
             fi
 
-            TMP_FREE=${'$'}(df -k /tmp 2>/dev/null | awk 'NR==2{print \$4}' | grep -E '^[0-9]+$' || echo 0)
-            if [ -z "${'$'}TMP_FREE" ]; then TMP_FREE=0; fi
+            free_kb() {
+              DF_OUT=${'$'}(df -k "${'$'}1" 2>/dev/null | tail -n 1)
+              set -- ${'$'}DF_OUT
+              VAL=0
+              case "${'$'}#" in
+                6) VAL="${'$'}4" ;;
+                5) VAL="${'$'}3" ;;
+                4) VAL="${'$'}3" ;;
+              esac
+              case "${'$'}VAL" in
+                ''|*[!0-9]*) VAL=0 ;;
+              esac
+              echo "${'$'}VAL"
+            }
+
+            mount /cache >/dev/null 2>&1 || true
+            mount /data >/dev/null 2>&1 || true
+            mount /sdcard >/dev/null 2>&1 || true
+
+            TMP_FREE=${'$'}(free_kb /tmp)
 
             CACHE_WR=0
-            if [ ! -d /cache/recovery ]; then mount /cache >/dev/null 2>&1 || true; fi
             mkdir -p /cache/recovery >/dev/null 2>&1 || true
-            if touch /cache/recovery/.wtest >/dev/null 2>&1 && rm -f /cache/recovery/.wtest >/dev/null 2>&1; then CACHE_WR=1; fi
-            CACHE_FREE=${'$'}(df -k /cache 2>/dev/null | awk 'NR==2{print \$4}' | grep -E '^[0-9]+$' || echo 0)
-            if [ -z "${'$'}CACHE_FREE" ]; then CACHE_FREE=0; fi
+            if touch /cache/recovery/.wtest >/dev/null 2>&1 && rm -f /cache/recovery/.wtest >/dev/null 2>&1; then
+              CACHE_WR=1
+            fi
+            CACHE_FREE=${'$'}(free_kb /cache)
 
             SD_PATH=""
             SD_WR=0
-            for candidate in /sdcard /storage/sdcard0 /data/media/0; do
+            for candidate in /sdcard /storage/sdcard0 /data/media/0 /storage/emulated/0 /mnt/sdcard /extSdCard /external_sd; do
               if [ -d "${'$'}candidate" ] && mkdir -p "${'$'}candidate/OTG_Flash" >/dev/null 2>&1 && touch "${'$'}candidate/OTG_Flash/.wtest" >/dev/null 2>&1; then
                 rm -f "${'$'}candidate/OTG_Flash/.wtest" >/dev/null 2>&1
                 SD_PATH="${'$'}candidate"
@@ -896,6 +939,17 @@ class AdbProtocol(
                 break
               fi
             done
+            if [ "${'$'}SD_WR" = "0" ] && [ -n "${'$'}TWRP_BIN" ]; then
+              "${'$'}TWRP_BIN" mount sdcard >/dev/null 2>&1 || "${'$'}TWRP_BIN" mount data >/dev/null 2>&1 || true
+              for candidate in /sdcard /data/media/0 /external_sd; do
+                if [ -d "${'$'}candidate" ] && mkdir -p "${'$'}candidate/OTG_Flash" >/dev/null 2>&1 && touch "${'$'}candidate/OTG_Flash/.wtest" >/dev/null 2>&1; then
+                  rm -f "${'$'}candidate/OTG_Flash/.wtest" >/dev/null 2>&1
+                  SD_PATH="${'$'}candidate"
+                  SD_WR=1
+                  break
+                fi
+              done
+            fi
 
             DATA_OTA_WR=0
             if mkdir -p /data/ota_package >/dev/null 2>&1 && touch /data/ota_package/.wtest >/dev/null 2>&1; then
@@ -903,15 +957,22 @@ class AdbProtocol(
               DATA_OTA_WR=1
             fi
 
-            echo "REC_ENV|${'$'}FLAVOR|${'$'}TWRP_CLI|${'$'}HAS_ORS|${'$'}HAS_EXT|${'$'}HAS_AOSP|${'$'}TMP_FREE|${'$'}CACHE_FREE|${'$'}CACHE_WR|${'$'}SD_PATH|${'$'}SD_WR|${'$'}DATA_OTA_WR"
-        """.trimIndent().replace("\n", "; ")
+            echo "REC_ENV|${'$'}FLAVOR|${'$'}TWRP_CLI|${'$'}HAS_ORS|${'$'}HAS_EXT|${'$'}HAS_AOSP|${'$'}TMP_FREE|${'$'}CACHE_FREE|${'$'}CACHE_WR|${'$'}SD_PATH|${'$'}SD_WR|${'$'}DATA_OTA_WR|${'$'}TWRP_BIN"
+        """.trimIndent()
 
-        val out = runCatching { shell(probe, timeoutMs = 10000) }.getOrDefault("")
+        val out = runCatching { shell(probe, timeoutMs = 12000) }.getOrElse { err ->
+            onLog("هشدار اجرای اسکریپت شناسایی ریکاوری: ${err.message}")
+            ""
+        }
         val line = out.lineSequence().lastOrNull { it.startsWith("REC_ENV|") }.orEmpty()
+        if (line.isBlank() && out.isNotBlank()) {
+            onLog("خروجی غیرمنتظره اسکریپت ریکاوری: ${out.trim().take(200)}")
+        }
         val parts = line.split("|")
         val env = RecoveryEnvironment(
             flavor = parts.getOrNull(1).orEmpty().ifBlank { "Custom Recovery" },
             hasTwrpCli = parts.getOrNull(2) == "1",
+            twrpBin = parts.getOrNull(12).orEmpty().ifBlank { "twrp" },
             supportsOrs = parts.getOrNull(3) == "1",
             supportsExtendedCmd = parts.getOrNull(4) == "1",
             supportsAospCmd = parts.getOrNull(5) == "1",
@@ -938,9 +999,9 @@ class AdbProtocol(
         }
         val env = detectRecoveryEnvironment(onLog)
         if (env.hasTwrpCli) {
-            onLog("ارسال فرمان twrp sideload به ${env.flavor}...")
+            onLog("ارسال فرمان ${env.twrpBin} sideload به ${env.flavor}...")
             return try {
-                val out = shell("twrp sideload", timeoutMs = 6000)
+                val out = shell("${env.twrpBin} sideload", timeoutMs = 6000)
                 onLog("فرمان Sideload ارسال شد ✅ — منتظر اتصال مجدد USB در حالت Sideload باشید.")
                 out.ifBlank { "twrp sideload sent" }
             } catch (e: Exception) {
@@ -960,7 +1021,7 @@ class AdbProtocol(
 
         if (env.cacheWritable && env.supportsOrs) {
             onLog("تنظیم اسکریپت OpenRecoveryScript برای ورود خودکار به Sideload در ${env.flavor}...")
-            shell("printf 'sideload\\n' > /cache/recovery/openrecoveryscript && sync", timeoutMs = 6000)
+            shell("echo 'sideload' > /cache/recovery/openrecoveryscript && sync", timeoutMs = 6000)
             runCatching { reboot("recovery") }
             onLog("فرمان ریبوت به حالت Sideload ارسال شد ✅")
             return "openrecoveryscript sideload reboot sent"
@@ -968,7 +1029,7 @@ class AdbProtocol(
 
         if (env.cacheWritable && env.supportsAospCmd) {
             onLog("تنظیم /cache/recovery/command برای ورود به ADB Sideload در ${env.flavor}...")
-            shell("printf '--sideload\\n' > /cache/recovery/command && sync", timeoutMs = 6000)
+            shell("echo '--sideload' > /cache/recovery/command && sync", timeoutMs = 6000)
             runCatching { reboot("recovery") }
             onLog("فرمان ریبوت به حالت Sideload ارسال شد ✅")
             return "aosp recovery --sideload reboot sent"
@@ -1058,7 +1119,10 @@ class AdbProtocol(
             val targetPath = when {
                 effectiveSize > 0L && env.tmpFreeKb >= needKb -> "/tmp/$safeName"
                 env.sdWritable -> "${env.sdPath}/OTG_Flash/$safeName"
-                env.cacheWritable && env.cacheFreeKb >= needKb -> "/cache/OTG_Flash/$safeName"
+                env.cacheWritable && env.cacheFreeKb >= needKb -> {
+                    shell("mkdir -p /cache/OTG_Flash >/dev/null 2>&1 || true", timeoutMs = 4000)
+                    "/cache/OTG_Flash/$safeName"
+                }
                 else -> "/tmp/$safeName"
             }
             onLog("مسیر انتقال انتخاب‌شده در ${env.flavor}: $targetPath (tmpFree=${env.tmpFreeKb / 1024} MB)")
@@ -1080,10 +1144,22 @@ class AdbProtocol(
                 throw CancellationException("نصب در ریکاوری پیش از اجرا توسط کاربر لغو شد.")
             }
             try {
-                onLog("اجرای نصب خودکار در ${env.flavor}: twrp install $targetPath ...")
-                val out = shell("twrp install \"$targetPath\" 2>&1", timeoutMs = 180000)
-                onLog(out.ifBlank { "فرمان نصب در ${env.flavor} پایان یافت." })
-                return out
+                onLog("اجرای نصب خودکار در ${env.flavor}: ${env.twrpBin} install $targetPath ...")
+                val rawOut = shell("${env.twrpBin} install \"$targetPath\" 2>&1; echo \"__EC=${'$'}?\"", timeoutMs = 600000)
+                val ecLine = rawOut.lineSequence().lastOrNull { it.startsWith("__EC=") }
+                val exitCode = ecLine?.substringAfter("__EC=")?.trim()?.toIntOrNull() ?: 0
+                val cleanOut = rawOut.lineSequence().filterNot { it.startsWith("__EC=") }.joinToString("\n").trim()
+                onLog(cleanOut.ifBlank { "فرمان نصب در ${env.flavor} پایان یافت (EC=$exitCode)." })
+                if (exitCode != 0 ||
+                    cleanOut.contains("Error installing zip file", ignoreCase = true) ||
+                    cleanOut.contains("Updater process ended with ERROR", ignoreCase = true) ||
+                    cleanOut.contains("Zip signature verification failed", ignoreCase = true)
+                ) {
+                    throw IllegalStateException(
+                        cleanOut.ifBlank { "نصب فایل در ${env.flavor} با خطا متوقف شد (کد خروج: $exitCode)." }
+                    )
+                }
+                return cleanOut
             } finally {
                 if (targetPath.startsWith("/tmp/")) {
                     runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
@@ -1127,7 +1203,7 @@ class AdbProtocol(
             env.supportsExtendedCmd -> {
                 onLog("ثبت اسکریپت CWM (/cache/recovery/extendedcommand) برای نصب خودکار $scriptPath...")
                 shell(
-                    "printf 'ui_print(\"OTG FlashTool: Installing $safeName...\");\\ninstall_zip(\"$scriptPath\");\\n' > /cache/recovery/extendedcommand && sync",
+                    "(echo 'ui_print(\"OTG FlashTool: Installing $safeName...\");' && echo 'install_zip(\"$scriptPath\");') > /cache/recovery/extendedcommand && sync",
                     timeoutMs = 8000
                 )
                 "CWM extendedcommand: install_zip(\"$scriptPath\")"
@@ -1135,7 +1211,7 @@ class AdbProtocol(
             env.supportsOrs -> {
                 onLog("ثبت اسکریپت OpenRecoveryScript برای نصب خودکار $scriptPath...")
                 shell(
-                    "printf 'install $scriptPath\\n' > /cache/recovery/openrecoveryscript && sync",
+                    "echo 'install $scriptPath' > /cache/recovery/openrecoveryscript && sync",
                     timeoutMs = 8000
                 )
                 "OpenRecoveryScript: install $scriptPath"
@@ -1143,7 +1219,7 @@ class AdbProtocol(
             else -> {
                 onLog("ثبت اسکریپت AOSP Recovery (/cache/recovery/command) برای نصب $scriptPath...")
                 shell(
-                    "printf '--update_package=$scriptPath\\n' > /cache/recovery/command && sync",
+                    "echo '--update_package=$scriptPath' > /cache/recovery/command && sync",
                     timeoutMs = 8000
                 )
                 "AOSP command: --update_package=$scriptPath"
@@ -1166,8 +1242,8 @@ class AdbProtocol(
         }
         val env = detectRecoveryEnvironment(onLog)
         if (env.hasTwrpCli) {
-            onLog("اجرای پاک‌سازی Cache و Dalvik در ${env.flavor} (twrp wipe)...")
-            val out = shell("twrp wipe cache 2>&1 && twrp wipe dalvik 2>&1", timeoutMs = 45000)
+            onLog("اجرای پاک‌سازی Cache و Dalvik در ${env.flavor} (${env.twrpBin} wipe)...")
+            val out = shell("${env.twrpBin} wipe cache 2>&1 && ${env.twrpBin} wipe dalvik 2>&1", timeoutMs = 45000)
             onLog(out.ifBlank { "پاک‌سازی Cache و Dalvik در ${env.flavor} کامل شد ✅" })
             return out.ifBlank { "Wipe Cache & Dalvik OK (${env.flavor})" }
         }
@@ -1200,7 +1276,7 @@ class AdbProtocol(
         }
 
         if (env.cacheWritable && env.supportsExtendedCmd) {
-            shell("printf 'format(\"/cache\");\\n' > /cache/recovery/extendedcommand && sync", timeoutMs = 8000)
+            shell("echo 'format(\"/cache\");' > /cache/recovery/extendedcommand && sync", timeoutMs = 8000)
             runCatching { reboot("recovery") }
             val msg = "اسکریپت پاک‌سازی Cache (extendedcommand) برای ${env.flavor} ثبت و اجرا شد ✅"
             onLog(msg)
@@ -1208,7 +1284,7 @@ class AdbProtocol(
         }
 
         if (env.cacheWritable) {
-            shell("printf '--wipe_cache\\n' > /cache/recovery/command && sync", timeoutMs = 8000)
+            shell("echo '--wipe_cache' > /cache/recovery/command && sync", timeoutMs = 8000)
             runCatching { reboot("recovery") }
             val msg = "فرمان --wipe_cache در ${env.flavor} ثبت و ریکاوری ریبوت شد ✅"
             onLog(msg)
@@ -1807,13 +1883,13 @@ class AdbProtocol(
                 sh -c "${'$'}1"
               fi
             }
-            SLOT=${'$'}(getprop ro.boot.slot_suffix 2>/dev/null)
-            PART=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/recovery\${'$'}SLOT /dev/block/bootdevice/by-name/recovery /dev/block/bootdevice/by-name/RECOVERY\${'$'}SLOT /dev/block/bootdevice/by-name/RECOVERY /dev/block/by-name/recovery\${'$'}SLOT /dev/block/by-name/recovery /dev/block/by-name/RECOVERY\${'$'}SLOT /dev/block/by-name/RECOVERY /dev/block/platform/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/by-name/recovery /dev/block/platform/*/by-name/RECOVERY\${'$'}SLOT /dev/block/platform/*/by-name/RECOVERY /dev/block/platform/*/*/by-name/recovery\${'$'}SLOT /dev/block/platform/*/*/by-name/recovery /dev/block/platform/*/*/by-name/RECOVERY\${'$'}SLOT /dev/block/platform/*/*/by-name/RECOVERY; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+            SLOT=${'$'}(getprop ro.boot.slot_suffix 2>/dev/null || true)
+            PART=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/recovery${'$'}SLOT /dev/block/bootdevice/by-name/recovery /dev/block/bootdevice/by-name/RECOVERY${'$'}SLOT /dev/block/bootdevice/by-name/RECOVERY /dev/block/by-name/recovery${'$'}SLOT /dev/block/by-name/recovery /dev/block/by-name/RECOVERY${'$'}SLOT /dev/block/by-name/RECOVERY /dev/block/platform/*/by-name/recovery${'$'}SLOT /dev/block/platform/*/by-name/recovery /dev/block/platform/*/by-name/RECOVERY${'$'}SLOT /dev/block/platform/*/by-name/RECOVERY /dev/block/platform/*/*/by-name/recovery${'$'}SLOT /dev/block/platform/*/*/by-name/recovery /dev/block/platform/*/*/by-name/RECOVERY${'$'}SLOT /dev/block/platform/*/*/by-name/RECOVERY; do if [ -e \"\$p\" ]; then echo \"\$p\"; break; fi; done" 2>/dev/null)
             if [ -z "${'$'}PART" ]; then
-              PART=${'$'}(run_cmd "for f in /etc/twrp.fstab /etc/recovery.fstab /vendor/etc/recovery.fstab; do if [ -r \"\${'$'}f\" ]; then hit=\$(grep -E '(^|[ \t])/recovery([ \t]|$)' \"\${'$'}f\" 2>/dev/null | tr ' \t' '\n' | grep '^/dev/block/' | head -n 1); if [ -n \"\${'$'}hit\" ] && [ -e \"\${'$'}hit\" ]; then echo \"\${'$'}hit\"; break; fi; fi; done" 2>/dev/null)
+              PART=${'$'}(run_cmd "for f in /etc/twrp.fstab /etc/recovery.fstab /vendor/etc/recovery.fstab; do if [ -r \"\$f\" ]; then hit=\$(grep -E '(^|[[:space:]])/recovery([[:space:]]|$)' \"\$f\" 2>/dev/null | tr ' \t' '\n' | grep '^/dev/block/' | head -n 1); if [ -n \"\$hit\" ] && [ -e \"\$hit\" ]; then echo \"\$hit\"; break; fi; fi; done" 2>/dev/null)
             fi
             if [ -z "${'$'}PART" ]; then
-              VBOOT=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/vendor_boot\${'$'}SLOT /dev/block/by-name/vendor_boot\${'$'}SLOT /dev/block/platform/*/*/by-name/vendor_boot\${'$'}SLOT; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+              VBOOT=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/vendor_boot${'$'}SLOT /dev/block/by-name/vendor_boot${'$'}SLOT /dev/block/platform/*/*/by-name/vendor_boot${'$'}SLOT; do if [ -e \"\$p\" ]; then echo \"\$p\"; break; fi; done" 2>/dev/null)
               echo "NO_REC|${'$'}VBOOT"
               exit 0
             fi
@@ -1827,7 +1903,7 @@ class AdbProtocol(
               STAGE="/tmp/$stagingFileName"
             fi
             echo "OK|${'$'}PART|${'$'}SIZE|${'$'}USE_SU|${'$'}STAGE"
-        """.trimIndent().replace("\n", "; ")
+        """.trimIndent()
 
         val out = shell(probeScript, timeoutMs = 15000).trim()
         val line = out.lineSequence().lastOrNull { it.isNotBlank() }.orEmpty()
