@@ -410,11 +410,11 @@ object AppStrings {
         override val adbSafeModeBtn = "حالت امن"
         override val adbSafeModeSentMsg = "دستور ورود به حالت امن (Safe Mode) ارسال شد ✅"
         override val adbSafeModeNonRootMsg = "منوی پاور روی گوشی مقصد باز شد؛ «خاموش کردن» را نگه دارید تا Safe Mode بیاید (گوشی غیرروت است)."
-        override val twrpCardTitle = "فلش و انتقال مستقیم در ریکاوری کاستوم (TWRP / OrangeFox)"
-        override val twrpCardDesc = "وقتی گوشی مقصد داخل منوی اصلی ریکاوری کاستوم (حالت recovery::) است، بدون نیاز به وارد شدن به Sideload فایل فلش‌شدنی (مثل Magisk، رام کاستوم یا GApps) را مستقیماً به گوشی بفرستید و نصب کنید یا هر فایلی را از طریق ADB Push منتقل کنید."
-        override val twrpSideloadActiveNotice = "⚠️ گوشی اکنون در حالت ADB Sideload است؛ دکمه‌های نصب مستقیم TWRP و ADB Push تا زمان زدن Cancel Sideload روی گوشی غیرفعال هستند. می‌توانید فایل را از کارت «ADB Sideload» در پایین بفرستید."
+        override val twrpCardTitle = "فلش و انتقال مستقیم در ریکاوری کاستوم (TWRP / OrangeFox / CWM / AOSP)"
+        override val twrpCardDesc = "سازگار با همه ریکاوری‌های کاستوم: خانواده TWRP (OrangeFox، PitchBlack، SkyHawk، RedWolf، Pterodon)، ریکاوری‌های کلاسیک (CWM، PhilZ، Carliv، 4EXT) و LineageOS / CyanogenMod / OmniROM / AOSP. در حالت recovery:: فایل فلش‌شدنی را مستقیماً یا با اسکریپت خودکار نصب کنید یا با ADB Push منتقل نمایید."
+        override val twrpSideloadActiveNotice = "⚠️ گوشی اکنون در حالت ADB Sideload است؛ نصب مستقیم و ADB Push تا زمان خروج از Sideload غیرفعال هستند. فایل را از کارت «ADB Sideload» در بالا بفرستید یا در ریکاوری لغو کنید."
         override val twrpPickZipBtn = "انتخاب فایل فلش‌شدنی (.zip / Magisk .apk)"
-        override val twrpDirectFlashBtn = "ارسال و نصب مستقیم در TWRP"
+        override val twrpDirectFlashBtn = "ارسال و نصب مستقیم در ریکاوری کاستوم"
         override val twrpFlashDone: (String) -> String = { name -> "فایل $name به ریکاوری منتقل و فرمان نصب اجرا شد ✅" }
         override val twrpStartSideloadBtn = "ورود خودکار به Sideload"
         override val twrpCancelSideloadBtn = "لغو حالت Sideload"
@@ -429,7 +429,7 @@ object AppStrings {
         override val adbInstallApkBtn = "نصب مستقیم APK روی گوشی مقصد (pm install)"
         override val adbInstallApkDone: (String) -> String = { name -> "بسته $name روی گوشی مقصد نصب شد ✅" }
         override val recoveryBackupCardTitle = "بکاپ و بازگردانی پارتیشن ریکاوری (Recovery Backup / Restore)"
-        override val recoveryBackupCardDesc = "بکاپ گرفتن از ریکاوری فعلی گوشی مقصد (.img) و ذخیره روی گوشی مبدا در حالت ریکاوری کاستوم (TWRP) یا ADB روت‌شده، و بازگردانی (Restore) ایمیج ریکاوری از طریق ADB یا Fastboot."
+        override val recoveryBackupCardDesc = "بکاپ گرفتن از ریکاوری فعلی گوشی مقصد (.img) و ذخیره روی گوشی مبدا در همه ریکاوری‌های کاستوم (TWRP، OrangeFox، CWM، PhilZ، LineageOS) یا ADB روت‌شده، و بازگردانی ایمیج ریکاوری از طریق ADB یا Fastboot/FastbootD."
         override val recoveryBackupStartBtn = "گرفتن بکاپ از ریکاوری (.img)"
         override val recoveryBackupDoneMsg: (String) -> String = { name -> "بکاپ ریکاوری با موفقیت در $name ذخیره شد ✅" }
         override val recoveryRestorePickBtn = "انتخاب فایل بکاپ ریکاوری (.img)"
@@ -485,7 +485,7 @@ object AppStrings {
         override val magiskCardDesc = "Magisk یک ابزار متن‌باز مدیریت روت، ماژول‌ها و Zygisk است. آخرین نسخه رسمی را از گیت‌هاب دانلود کنید؛ معمولاً همین فایل .apk رسمی مستقیماً قابل فلش در TWRP / ADB Sideload است (یا در صورت نیاز می‌توانید آن را به .zip تبدیل کنید، و برای روش دوم boot/init_boot پچ‌شده را با Fastboot فلش بزنید)."
         override val magiskDownloadBtn = "دریافت آخرین نسخه Magisk از گیت‌هاب"
         override val magiskConvertBtn = "تبدیل Magisk.apk به فایل فلش‌شدنی (.zip)"
-        override val magiskConvertNote = "💡 نکته: معمولاً برای فایل فلش‌شدنی نیازی نیست Magisk را از .apk به .zip تبدیل کنید؛ همین .apk بودن برای فلش کردن در بیشتر ریکاوری‌های کاستوم (TWRP / OrangeFox) و ADB Sideload کفایت می‌کند. این دکمه فقط زمانی لازم است که ریکاوری قدیمی باشد و فایل‌های .apk را نمایش ندهد."
+        override val magiskConvertNote = "💡 نکته: معمولاً برای فایل فلش‌شدنی نیازی نیست Magisk را از .apk به .zip تبدیل کنید؛ همین .apk بودن برای فلش کردن در بیشتر ریکاوری‌های کاستوم (TWRP / OrangeFox / PBRP) و ADB Sideload کفایت می‌کند. این دکمه برای ریکاوری‌های قدیمی‌تر (مثل CWM / PhilZ / Carliv / AOSP) است که فقط .zip را نمایش می‌دهند یا نصب می‌کنند."
         override val magiskConvertDone: (String) -> String = { name -> "فایل فلش‌شدنی $name با موفقیت ساخته شد" }
         override val magiskInvalidApkError = "فایل انتخاب‌شده یک APK/ZIP معتبر نیست (هدر PK یافت نشد)."
         override val sideloadTitle = "فلش در ریکاوری کاستوم (ADB Sideload)"
@@ -493,7 +493,7 @@ object AppStrings {
         override val sideloadAutoSyncedNote: (String) -> String = { name -> "فایل «$name» به‌صورت خودکار برای Sideload آماده شد ✅" }
         override val adbToolsCollapsedInSideloadTitle: (Boolean) -> String = { open ->
             if (open) "بستن سایر ابزارهای غیرفعال در حالت Sideload"
-            else "نمایش سایر ابزارهای ADB / TWRP و Fastboot (غیرفعال در Sideload)"
+            else "نمایش سایر ابزارهای ADB / ریکاوری کاستوم و Fastboot (غیرفعال در Sideload)"
         }
         override val sideloadPickZip = "انتخاب فایل فلش‌شدنی (.zip / .apk) برای Sideload"
         override val sideloadFlashBtn = "ارسال و فلش (ADB Sideload)"
@@ -753,15 +753,15 @@ object AppStrings {
         override val adbSafeModeBtn = "Safe Mode"
         override val adbSafeModeSentMsg = "Safe Mode reboot command sent ✅"
         override val adbSafeModeNonRootMsg = "Target power menu opened — long-press 'Power off' for Safe Mode (target is non-rooted)."
-        override val twrpCardTitle = "Custom Recovery (TWRP / OrangeFox) Direct OTG Flash & Push"
-        override val twrpCardDesc = "When the target phone is inside Custom Recovery (recovery:: mode), push and install a flashable package (.zip / Magisk .apk) directly without entering Sideload, or transfer any file via ADB Push."
-        override val twrpSideloadActiveNotice = "⚠️ Target is currently in ADB Sideload mode; Direct TWRP Install & ADB Push are disabled until you tap Cancel Sideload on the phone, or scroll down to flash via ADB Sideload."
+        override val twrpCardTitle = "Custom Recovery (TWRP / OrangeFox / CWM / AOSP) Flash & Push"
+        override val twrpCardDesc = "Supports all custom recoveries: TWRP family (OrangeFox, PitchBlack/PBRP, SkyHawk/SHRP, RedWolf, Pterodon, OrangeWolf), Classic (CWM, PhilZ Touch, Carliv/CTR, 4EXT, Amon_RA, RZ), and LineageOS / CyanogenMod / OmniROM / AOSP. Push & install directly or queue recovery scripts automatically."
+        override val twrpSideloadActiveNotice = "⚠️ Target is currently in ADB Sideload mode; Direct Recovery Install & ADB Push are disabled until Sideload exits. Send your ZIP using the 'ADB Sideload' card above or cancel Sideload on the phone."
         override val twrpPickZipBtn = "Select Flashable (.zip / Magisk .apk)"
-        override val twrpDirectFlashBtn = "Push & Install directly in TWRP"
+        override val twrpDirectFlashBtn = "Push & Install in Custom Recovery"
         override val twrpFlashDone: (String) -> String = { name -> "$name pushed & installed in Custom Recovery ✅" }
         override val twrpStartSideloadBtn = "Enter Sideload"
         override val twrpCancelSideloadBtn = "Cancel Sideload"
-        override val twrpCancelSideloadDone = "Sideload cancel signal sent to recovery"
+        override val twrpCancelSideloadDone = "Sideload exit signal sent to recovery"
         override val twrpWipeCacheBtn = "Wipe Cache / Dalvik"
         override val twrpWipeCacheDone = "Cache & Dalvik wiped in Custom Recovery"
         override val adbPushTitle = "Push Any File to Target Storage (ADB Push / Sync)"
@@ -772,7 +772,7 @@ object AppStrings {
         override val adbInstallApkBtn = "Direct Install APK on Target (pm install)"
         override val adbInstallApkDone: (String) -> String = { name -> "APK $name installed on target ✅" }
         override val recoveryBackupCardTitle = "Recovery Partition Backup & Restore (.img)"
-        override val recoveryBackupCardDesc = "Back up the target phone's recovery partition directly over OTG to your host phone (requires Custom Recovery or Rooted ADB), and restore any saved recovery.img via ADB/TWRP or Fastboot."
+        override val recoveryBackupCardDesc = "Back up the target phone's recovery partition directly over OTG (works in TWRP, OrangeFox, CWM, PhilZ, LineageOS recovery, or Rooted ADB), and restore any saved recovery.img via ADB or Fastboot/FastbootD."
         override val recoveryBackupStartBtn = "Backup Recovery (.img)"
         override val recoveryBackupDoneMsg: (String) -> String = { name -> "Recovery backup saved to $name ✅" }
         override val recoveryRestorePickBtn = "Select Recovery Image (.img)"
@@ -828,7 +828,7 @@ object AppStrings {
         override val magiskCardDesc = "Magisk is an open-source root management suite supporting root permissions, modules, and Zygisk. Download the latest official release from GitHub; usually the official .apk itself can be flashed directly in TWRP / ADB Sideload (convert to .zip only if needed, or flash patched boot/init_boot via Fastboot)."
         override val magiskDownloadBtn = "Get Latest Official Magisk (GitHub)"
         override val magiskConvertBtn = "Convert Magisk.apk to Flashable .zip"
-        override val magiskConvertNote = "💡 Tip: Usually you do NOT need to convert Magisk.apk to .zip — keeping it as .apk is already enough for flashing in most custom recoveries (TWRP / OrangeFox) and ADB Sideload. Only convert to .zip if an older recovery hides .apk files."
+        override val magiskConvertNote = "💡 Tip: Usually you do NOT need to convert Magisk.apk to .zip — keeping it as .apk works directly in TWRP, OrangeFox, PBRP, and modern ADB Sideload. Convert to .zip for classic recoveries (CWM / PhilZ / Carliv / AOSP) that only show or flash .zip files."
         override val magiskConvertDone: (String) -> String = { name -> "Flashable $name saved successfully" }
         override val magiskInvalidApkError = "Selected file is not a valid APK/ZIP archive (missing PK signature)."
         override val sideloadTitle = "Custom Recovery Flash (ADB Sideload)"
@@ -836,7 +836,7 @@ object AppStrings {
         override val sideloadAutoSyncedNote: (String) -> String = { name -> "Auto-loaded '$name' for ADB Sideload ✅" }
         override val adbToolsCollapsedInSideloadTitle: (Boolean) -> String = { open ->
             if (open) "Hide Other Tools (Disabled in Sideload Mode)"
-            else "Show Other ADB / TWRP & Fastboot Tools (Disabled in Sideload)"
+            else "Show Other ADB / Custom Recovery & Fastboot Tools (Disabled in Sideload)"
         }
         override val sideloadPickZip = "Select Flashable (.zip / .apk) for Sideload"
         override val sideloadFlashBtn = "Flash via ADB Sideload"

@@ -748,7 +748,7 @@ class AdbProtocol(
         if (!hasPkMagic) {
             throw IllegalStateException(
                 "فایل «$fileName» یک پکیج زیپ فلش‌شدنی (PKZIP) نیست (احتمالاً فایل خام .img است). " +
-                    "فایل‌های .img را با «ADB Push» به گوشی بفرستید و داخل خود TWRP از «Install → Install Image» نصب کنید، یا به‌صورت .tar در Download Mode فلش بزنید."
+                    "فایل‌های .img را با «ADB Push» به گوشی بفرستید و داخل ریکاوری کاستوم (مثل TWRP / OrangeFox / PBRP) نصب کنید یا در Download Mode / Fastboot فلش بزنید."
             )
         }
 
@@ -802,77 +802,220 @@ class AdbProtocol(
                 ""
             }
             throw IllegalStateException(
-                "فایل «$fileName» اسکریپت فلش ریکاوری (META-INF/com/google/android/update-binary) را ندارد و TWRP خطای Invalid zip file format می‌دهد!$imgHint\n" +
-                    "• فایل‌های .img را با بخش «ADB Push» پایین‌تر به گوشی بفرستید و داخل خود TWRP از «Install → Install Image» نصب کنید، یا در Download Mode به‌صورت .tar فلش بزنید."
+                "فایل «$fileName» اسکریپت فلش ریکاوری (META-INF/com/google/android/update-binary) را ندارد و ریکاوری خطای Invalid zip file format می‌دهد!$imgHint\n" +
+                    "• فایل‌های .img را با بخش «ADB Push» پایین‌تر به گوشی بفرستید و داخل ریکاوری یا Fastboot نصب کنید."
             )
         }
         onLog("ساختار پکیج فلش‌شدنی تایید شد (META-INF/update-binary) ✅")
     }
 
+    private data class RecoveryEnvironment(
+        val flavor: String,
+        val hasTwrpCli: Boolean,
+        val supportsOrs: Boolean,
+        val supportsExtendedCmd: Boolean,
+        val supportsAospCmd: Boolean,
+        val tmpFreeKb: Long,
+        val cacheFreeKb: Long,
+        val cacheWritable: Boolean,
+        val sdPath: String,
+        val sdWritable: Boolean,
+        val dataOtaWritable: Boolean
+    )
+
+    private fun detectRecoveryEnvironment(onLog: (String) -> Unit): RecoveryEnvironment {
+        val probe = """
+            FLAVOR=""
+            LOG_HEAD=${'$'}(cat /tmp/recovery.log 2>/dev/null | head -n 45 | tr '\n' ' ')
+            TWRP_CLI=0
+            if [ -x /sbin/twrp ] || [ -x /system/bin/twrp ] || command -v twrp >/dev/null 2>&1; then TWRP_CLI=1; fi
+            HAS_ORS=0
+            if [ "${'$'}TWRP_CLI" = "1" ] || [ -x /sbin/openrecoveryscript ] || grep -qi 'openrecoveryscript' /sbin/recovery /tmp/recovery.log 2>/dev/null; then HAS_ORS=1; fi
+            HAS_EXT=0
+            if grep -qi 'extendedcommand' /sbin/recovery 2>/dev/null || [ -e /sbin/nandroid ] || [ -e /sbin/killrecovery.sh ]; then HAS_EXT=1; fi
+            HAS_AOSP=0
+            if grep -qi 'update_package' /sbin/recovery 2>/dev/null || [ -d /cache/recovery ]; then HAS_AOSP=1; fi
+
+            if [ -n "${'$'}(getprop ro.orangefox.version 2>/dev/null)" ] || echo "${'$'}LOG_HEAD" | grep -qi 'OrangeFox'; then
+              FLAVOR="OrangeFox"
+            elif [ -n "${'$'}(getprop ro.pbrp.version 2>/dev/null)" ] || echo "${'$'}LOG_HEAD" | grep -qiE 'PitchBlack|PBRP'; then
+              FLAVOR="PitchBlack (PBRP)"
+            elif [ -n "${'$'}(getprop ro.shrp.version 2>/dev/null)" ] || echo "${'$'}LOG_HEAD" | grep -qiE 'SkyHawk|SHRP'; then
+              FLAVOR="SkyHawk (SHRP)"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'RedWolf'; then
+              FLAVOR="RedWolf (RWRP)"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'Pterodon'; then
+              FLAVOR="Pterodon"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'OrangeWolf'; then
+              FLAVOR="OrangeWolf"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'PhilZ'; then
+              FLAVOR="PhilZ Touch (CWM)"
+            elif echo "${'$'}LOG_HEAD" | grep -qiE 'Carliv|CTR'; then
+              FLAVOR="Carliv Touch (CTR)"
+            elif echo "${'$'}LOG_HEAD" | grep -qiE 'ClockworkMod|CWM-based'; then
+              FLAVOR="ClockworkMod (CWM)"
+            elif echo "${'$'}LOG_HEAD" | grep -qi '4EXT'; then
+              FLAVOR="4EXT Recovery"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'Amon_RA'; then
+              FLAVOR="Amon_RA"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'RZRecovery'; then
+              FLAVOR="RZ Recovery"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'LineageOS'; then
+              FLAVOR="LineageOS Recovery"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'Cyanogen'; then
+              FLAVOR="CyanogenMod Recovery"
+            elif echo "${'$'}LOG_HEAD" | grep -qi 'OmniROM'; then
+              FLAVOR="OmniROM Recovery"
+            elif [ "${'$'}TWRP_CLI" = "1" ] || [ -f /etc/twrp.fstab ] || echo "${'$'}LOG_HEAD" | grep -qi 'TWRP'; then
+              FLAVOR="TWRP"
+            elif [ "${'$'}HAS_EXT" = "1" ]; then
+              FLAVOR="CWM / Classic Recovery"
+            elif [ "${'$'}HAS_ORS" = "1" ]; then
+              FLAVOR="OpenRecoveryScript Recovery"
+            else
+              FLAVOR="AOSP / Minimal Recovery"
+            fi
+
+            TMP_FREE=${'$'}(df -k /tmp 2>/dev/null | awk 'NR==2{print \$4}' | grep -E '^[0-9]+$' || echo 0)
+            if [ -z "${'$'}TMP_FREE" ]; then TMP_FREE=0; fi
+
+            CACHE_WR=0
+            if [ ! -d /cache/recovery ]; then mount /cache >/dev/null 2>&1 || true; fi
+            mkdir -p /cache/recovery >/dev/null 2>&1 || true
+            if touch /cache/recovery/.wtest >/dev/null 2>&1 && rm -f /cache/recovery/.wtest >/dev/null 2>&1; then CACHE_WR=1; fi
+            CACHE_FREE=${'$'}(df -k /cache 2>/dev/null | awk 'NR==2{print \$4}' | grep -E '^[0-9]+$' || echo 0)
+            if [ -z "${'$'}CACHE_FREE" ]; then CACHE_FREE=0; fi
+
+            SD_PATH=""
+            SD_WR=0
+            for candidate in /sdcard /storage/sdcard0 /data/media/0; do
+              if [ -d "${'$'}candidate" ] && mkdir -p "${'$'}candidate/OTG_Flash" >/dev/null 2>&1 && touch "${'$'}candidate/OTG_Flash/.wtest" >/dev/null 2>&1; then
+                rm -f "${'$'}candidate/OTG_Flash/.wtest" >/dev/null 2>&1
+                SD_PATH="${'$'}candidate"
+                SD_WR=1
+                break
+              fi
+            done
+
+            DATA_OTA_WR=0
+            if mkdir -p /data/ota_package >/dev/null 2>&1 && touch /data/ota_package/.wtest >/dev/null 2>&1; then
+              rm -f /data/ota_package/.wtest >/dev/null 2>&1
+              DATA_OTA_WR=1
+            fi
+
+            echo "REC_ENV|${'$'}FLAVOR|${'$'}TWRP_CLI|${'$'}HAS_ORS|${'$'}HAS_EXT|${'$'}HAS_AOSP|${'$'}TMP_FREE|${'$'}CACHE_FREE|${'$'}CACHE_WR|${'$'}SD_PATH|${'$'}SD_WR|${'$'}DATA_OTA_WR"
+        """.trimIndent().replace("\n", "; ")
+
+        val out = runCatching { shell(probe, timeoutMs = 10000) }.getOrDefault("")
+        val line = out.lineSequence().lastOrNull { it.startsWith("REC_ENV|") }.orEmpty()
+        val parts = line.split("|")
+        val env = RecoveryEnvironment(
+            flavor = parts.getOrNull(1).orEmpty().ifBlank { "Custom Recovery" },
+            hasTwrpCli = parts.getOrNull(2) == "1",
+            supportsOrs = parts.getOrNull(3) == "1",
+            supportsExtendedCmd = parts.getOrNull(4) == "1",
+            supportsAospCmd = parts.getOrNull(5) == "1",
+            tmpFreeKb = parts.getOrNull(6)?.toLongOrNull() ?: 0L,
+            cacheFreeKb = parts.getOrNull(7)?.toLongOrNull() ?: 0L,
+            cacheWritable = parts.getOrNull(8) == "1",
+            sdPath = parts.getOrNull(9).orEmpty().ifBlank { "/sdcard" },
+            sdWritable = parts.getOrNull(10) == "1",
+            dataOtaWritable = parts.getOrNull(11) == "1"
+        )
+        onLog(
+            "محیط ریکاوری شناسایی شد: ${env.flavor} (twrp=${env.hasTwrpCli} · ORS=${env.supportsOrs} · CWM-Ext=${env.supportsExtendedCmd} · cacheWR=${env.cacheWritable} · sdWR=${env.sdWritable}) ✅"
+        )
+        return env
+    }
+
     /**
-     * Triggers `twrp sideload` and treats the expected adbd USB reconnect cleanly instead of logging an error.
+     * Triggers ADB Sideload in TWRP-family (`twrp sideload`) or script-based recoveries (ORS / AOSP command).
      */
     fun enterTwrpSideload(onLog: (String) -> Unit): String = synchronized(usbIoLock) {
         if (adbMode == "sideload") {
             onLog("گوشی هم‌اکنون در حالت ADB Sideload قرار دارد ✅")
             return "sideload"
         }
-        onLog("ارسال فرمان twrp sideload به ریکاوری...")
-        return try {
-            val out = shell("twrp sideload", timeoutMs = 6000)
-            onLog("فرمان Sideload ارسال شد ✅ — منتظر اتصال مجدد USB در حالت Sideload باشید.")
-            out.ifBlank { "twrp sideload sent" }
-        } catch (e: Exception) {
-            val msg = e.message.orEmpty()
-            val expectedReconnect = msg.contains("هدر ADB") ||
-                msg.contains("Timeout") ||
-                msg.contains("بسته شد") ||
-                msg.contains("CLSE")
-            if (expectedReconnect) {
-                onLog("فرمان ورود به ADB Sideload اجرا شد ✅ — ریکاوری در حال تغییر حالت USB به Sideload است...")
-                "twrp sideload triggered (USB reconnecting)"
-            } else {
-                throw e
+        val env = detectRecoveryEnvironment(onLog)
+        if (env.hasTwrpCli) {
+            onLog("ارسال فرمان twrp sideload به ${env.flavor}...")
+            return try {
+                val out = shell("twrp sideload", timeoutMs = 6000)
+                onLog("فرمان Sideload ارسال شد ✅ — منتظر اتصال مجدد USB در حالت Sideload باشید.")
+                out.ifBlank { "twrp sideload sent" }
+            } catch (e: Exception) {
+                val msg = e.message.orEmpty()
+                val expectedReconnect = msg.contains("هدر ADB") ||
+                    msg.contains("Timeout") ||
+                    msg.contains("بسته شد") ||
+                    msg.contains("CLSE")
+                if (expectedReconnect) {
+                    onLog("فرمان ورود به ADB Sideload اجرا شد ✅ — ریکاوری در حال تغییر حالت USB به Sideload است...")
+                    "twrp sideload triggered (USB reconnecting)"
+                } else {
+                    throw e
+                }
             }
         }
+
+        if (env.cacheWritable && env.supportsOrs) {
+            onLog("تنظیم اسکریپت OpenRecoveryScript برای ورود خودکار به Sideload در ${env.flavor}...")
+            shell("printf 'sideload\\n' > /cache/recovery/openrecoveryscript && sync", timeoutMs = 6000)
+            runCatching { reboot("recovery") }
+            onLog("فرمان ریبوت به حالت Sideload ارسال شد ✅")
+            return "openrecoveryscript sideload reboot sent"
+        }
+
+        if (env.cacheWritable && env.supportsAospCmd) {
+            onLog("تنظیم /cache/recovery/command برای ورود به ADB Sideload در ${env.flavor}...")
+            shell("printf '--sideload\\n' > /cache/recovery/command && sync", timeoutMs = 6000)
+            runCatching { reboot("recovery") }
+            onLog("فرمان ریبوت به حالت Sideload ارسال شد ✅")
+            return "aosp recovery --sideload reboot sent"
+        }
+
+        throw IllegalStateException(
+            "ریکاورى فعلی (${env.flavor}) دستور مستقیم ورود خودکار به Sideload ندارد.\n" +
+                "• در ریکاوری‌های CWM / PhilZ / Carliv روی خود صفحه گوشی وارد «Install zip → install zip from sideload» شوید یا مستقیماً از دکمه «ارسال و نصب مستقیم / اسکریپت ریکاوری» همین بخش استفاده کنید."
+        )
     }
 
     /**
-     * Cancels active waiting inside Recovery `Starting ADB sideload feature...` (`sideload::` / minadbd)
-     * by sending an empty/aborted sideload stream (`sideload-host:0` or `sideload:0` + `A_CLSE`),
-     * which causes TWRP's minadbd to exit cleanly back to the recovery menu so the user can choose another action.
+     * Cancels active waiting inside Recovery `Starting ADB sideload feature...` (`sideload::` / minadbd).
+     * Never sends illegal `A_CLSE(localId, 0)` and orders legacy `sideload:` vs modern `sideload-host:` by banner/maxdata.
      */
     fun cancelSideloadWait(onLog: (String) -> Unit): String = synchronized(usbIoLock) {
         if (adbMode != "sideload") {
             onLog("گوشی در حالت ADB Sideload نیست (حالت فعلی: $adbMode).")
             return adbMode
         }
-        onLog("ارسال فرمان لغو حالت ADB Sideload به ریکاوری...")
+        val isLegacyMinadbd = !banner.contains("features=", ignoreCase = true) && remoteMaxData <= 4096
+        val services = if (isLegacyMinadbd) {
+            listOf("sideload:0", "sideload:512", "sideload-host:0:65536")
+        } else {
+            listOf("sideload-host:0:65536", "sideload-host:512:512", "sideload:0")
+        }
+        onLog("ارسال فرمان خروج از حالت ADB Sideload (${if (isLegacyMinadbd) "کلاسیک" else "مدرن"})...")
         return try {
-            val localId = localIdCounter++
-            sendPacket(A_OPEN, localId, 0, "sideload-host:512:512\u0000".toByteArray(Charsets.US_ASCII))
-            var resp = readPacket(5000)
-            while (resp.arg1 != localId) {
-                resp = readPacket(5000)
-            }
-            if (resp.cmd == A_OKAY) {
-                val remoteId = resp.arg0
-                runCatching { sendPacket(A_CLSE, localId, remoteId) }
-                onLog("سیگنال لغو Sideload ارسال شد ✅ — ریکاوری در حال خروج از حالت Sideload است.")
-                "sideload cancelled"
-            } else {
-                if (resp.arg0 != 0) {
-                    runCatching { sendPacket(A_CLSE, localId, resp.arg0) }
+            for (svc in services) {
+                val id = localIdCounter++
+                sendPacket(A_OPEN, id, 0, "$svc\u0000".toByteArray(Charsets.US_ASCII))
+                var resp = readPacket(4500)
+                while (resp.arg1 != id) {
+                    resp = readPacket(4500)
                 }
-                val legId = localIdCounter++
-                sendPacket(A_OPEN, legId, 0, "sideload:512\u0000".toByteArray(Charsets.US_ASCII))
-                val legResp = runCatching { readPacket(4000) }.getOrNull()
-                if (legResp != null && legResp.cmd == A_OKAY && legResp.arg0 != 0) {
-                    runCatching { sendPacket(A_CLSE, legId, legResp.arg0) }
+                if (resp.cmd == A_OKAY) {
+                    if (resp.arg0 != 0) {
+                        runCatching { sendPacket(A_CLSE, id, resp.arg0) }
+                    }
+                    onLog("سیگنال خروج از Sideload ($svc) ارسال شد ✅ — ریکاوری در حال بازگشت است (در CWM/قدیمی در صورت ماندن، از منوی گوشی Cancel/Back را بزنید).")
+                    return "sideload cancelled ($svc)"
+                } else if (resp.cmd == A_CLSE && resp.arg0 != 0) {
+                    runCatching { sendPacket(A_CLSE, id, resp.arg0) }
                 }
-                onLog("فرمان خروج از Sideload ارسال شد ✅ — اگر صفحه ریکاوری هنوز تغییر نکرد، روی خود ریکاوری Cancel را بزنید.")
-                "sideload cancel attempted"
             }
+            onLog("ریکاوری فرمان لغو خودکار Sideload را نپذیرفت — در ریکاوری‌های کلاسیک (مثل CWM/PhilZ) دکمه پاور یا Back/Cancel را روی خود گوشی بزنید.")
+            "sideload cancel manual required"
         } catch (e: Exception) {
             val msg = e.message.orEmpty()
             val expectedReconnect = msg.contains("هدر ADB") ||
@@ -880,7 +1023,7 @@ class AdbProtocol(
                 msg.contains("بسته شد") ||
                 msg.contains("CLSE")
             if (expectedReconnect) {
-                onLog("حالت ADB Sideload بسته شد ✅ — ریکاوری در حال بازگشت به منوی اصلی است...")
+                onLog("کانال ADB Sideload بسته شد ✅ — ریکاوری در حال بازگشت به منوی اصلی است...")
                 "sideload exited (USB reconnecting)"
             } else {
                 throw e
@@ -889,10 +1032,10 @@ class AdbProtocol(
     }
 
     /**
-     * Custom Recovery (TWRP / OrangeFox / SHRP) 1-click flash:
-     * 1. Validates the flashable package contains an Android recovery updater script.
-     * 2. Pushes the .zip directly into /tmp/ or /sdcard/OTG_Flash/ via ADB Sync.
-     * 3. Executes `twrp install <path>` directly without requiring the user to open ADB Sideload!
+     * Universal Custom Recovery flash:
+     * - TWRP / OrangeFox / PBRP / SHRP / RedWolf / Pterodon / OrangeWolf: pushes to /tmp or /sdcard and runs `twrp install` live.
+     * - CWM / PhilZ / Carliv / 4EXT / OpenRecoveryScript: pushes to persistent /sdcard or /cache (never /tmp!) and queues extendedcommand / openrecoveryscript + `reboot recovery`.
+     * - AOSP / LineageOS / CyanogenMod / OmniROM / Minimal: pushes to persistent /cache or /data/ota_package and queues `/cache/recovery/command` (`--update_package=`) + `reboot recovery`.
      */
     fun flashZipInCustomRecovery(
         resolver: ContentResolver,
@@ -908,56 +1051,171 @@ class AdbProtocol(
         validateRecoveryFlashablePackage(resolver, uri, fileName, onLog)
         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
         val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "otg_flash.zip" }
-        val needKb = (effectiveSize / 1024L) + 24L * 1024L
+        val needKb = (effectiveSize / 1024L) + 16L * 1024L
 
-        val tmpFreeKb = runCatching {
-            shell("df -k /tmp 2>/dev/null | awk 'NR==2{print \$4}'", timeoutMs = 5000).trim().toLongOrNull() ?: 0L
-        }.getOrDefault(0L)
-        val sdWritable = runCatching {
-            shell(
-                "if [ -d /sdcard ] && (mkdir -p /sdcard/OTG_Flash 2>/dev/null || [ -d /sdcard/OTG_Flash ]) && (touch /sdcard/OTG_Flash/.wtest 2>/dev/null && rm -f /sdcard/OTG_Flash/.wtest 2>/dev/null); then echo OK; fi",
-                timeoutMs = 8000
-            ).contains("OK")
-        }.getOrDefault(false)
-
-        // Prefer /tmp RAM tmpfs when enough free RAM exists (fastest & avoids encrypted /data or FUSE stalls)
-        val targetPath = when {
-            effectiveSize > 0L && tmpFreeKb >= needKb -> "/tmp/$safeName"
-            sdWritable -> "/sdcard/OTG_Flash/$safeName"
-            else -> "/tmp/$safeName"
-        }
-        onLog("مسیر انتقال انتخاب‌شده در ریکاوری: $targetPath (tmpFree=${tmpFreeKb / 1024} MB)")
-
-        try {
-            pushUri(resolver, uri, targetPath, effectiveSize, onLog, onProgress, isCancelled = isCancelled)
-        } catch (ce: CancellationException) {
-            runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
-            throw ce
-        } catch (e: Exception) {
-            if (e.message?.contains("Timeout") == true) {
-                throw IllegalStateException(
-                    "${e.message}\n• اگر پورت USB یا حافظه ریکاوری پاسخ نداد، در ریکاوری وارد Advanced → ADB Sideload شوید و از دکمه «ADB Sideload» همین بخش استفاده کنید."
-                )
+        val env = detectRecoveryEnvironment(onLog)
+        if (env.hasTwrpCli) {
+            val targetPath = when {
+                effectiveSize > 0L && env.tmpFreeKb >= needKb -> "/tmp/$safeName"
+                env.sdWritable -> "${env.sdPath}/OTG_Flash/$safeName"
+                env.cacheWritable && env.cacheFreeKb >= needKb -> "/cache/OTG_Flash/$safeName"
+                else -> "/tmp/$safeName"
             }
-            throw e
-        }
-        if (isCancelled()) {
-            runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
-            throw CancellationException("نصب در TWRP پیش از اجرا توسط کاربر لغو شد.")
-        }
-        try {
-            onLog("اجرای نصب خودکار در ریکاوری کاستوم: twrp install $targetPath ...")
-            val out = shell(
-                "twrp install \"$targetPath\" 2>&1 || (which openrecoveryscript >/dev/null 2>&1 && echo 'install $targetPath' > /cache/recovery/openrecoveryscript && echo 'ORS_WRITTEN')",
-                timeoutMs = 180000
-            )
-            onLog(out.ifBlank { "فرمان نصب در TWRP پایان یافت." })
-            return out
-        } finally {
-            if (targetPath.startsWith("/tmp/")) {
+            onLog("مسیر انتقال انتخاب‌شده در ${env.flavor}: $targetPath (tmpFree=${env.tmpFreeKb / 1024} MB)")
+            try {
+                pushUri(resolver, uri, targetPath, effectiveSize, onLog, onProgress, isCancelled = isCancelled)
+            } catch (ce: CancellationException) {
                 runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
+                throw ce
+            } catch (e: Exception) {
+                if (e.message?.contains("Timeout") == true) {
+                    throw IllegalStateException(
+                        "${e.message}\n• اگر پورت USB یا حافظه ریکاوری پاسخ نداد، از «ADB Sideload» یا دکمه «ورود خودکار به Sideload» استفاده کنید."
+                    )
+                }
+                throw e
+            }
+            if (isCancelled()) {
+                runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
+                throw CancellationException("نصب در ریکاوری پیش از اجرا توسط کاربر لغو شد.")
+            }
+            try {
+                onLog("اجرای نصب خودکار در ${env.flavor}: twrp install $targetPath ...")
+                val out = shell("twrp install \"$targetPath\" 2>&1", timeoutMs = 180000)
+                onLog(out.ifBlank { "فرمان نصب در ${env.flavor} پایان یافت." })
+                return out
+            } finally {
+                if (targetPath.startsWith("/tmp/")) {
+                    runCatching { shell("rm -f \"$targetPath\"", timeoutMs = 4000) }
+                }
             }
         }
+
+        // Script-based recoveries (CWM / PhilZ / Carliv / 4EXT / LineageOS / CyanogenMod / OmniROM / AOSP)
+        // Must stage on persistent storage (/sdcard, /cache, or /data/ota_package) because recovery reboots to execute script.
+        val persistentPath = when {
+            env.sdWritable -> "${env.sdPath}/OTG_Flash/$safeName"
+            env.cacheWritable && env.cacheFreeKb >= needKb -> {
+                shell("mkdir -p /cache/otg_flash >/dev/null 2>&1 || true", timeoutMs = 4000)
+                "/cache/otg_flash/$safeName"
+            }
+            env.dataOtaWritable -> "/data/ota_package/$safeName"
+            else -> throw IllegalStateException(
+                "در ریکاوری ${env.flavor} هیچ حافظه دائمی (/sdcard یا /cache) قابل نوشتن نیست تا اسکریپت نصب خودکار پس از ریبوت اجرا شود.\n" +
+                    "• در منوی ریکاوری پارتیشن /sdcard یا /cache را Mount کنید و دوباره بزنید، یا فایل را روی کارت حافظه بریزید و نصب کنید."
+            )
+        }
+        onLog("مسیر ذخیره‌سازی دائمی برای ${env.flavor}: $persistentPath")
+        pushUri(resolver, uri, persistentPath, effectiveSize, onLog, onProgress, isCancelled = isCancelled)
+        if (isCancelled()) {
+            runCatching { shell("rm -f \"$persistentPath\"", timeoutMs = 4000) }
+            throw CancellationException("عملیات توسط کاربر لغو شد.")
+        }
+
+        val scriptPath = if (persistentPath.startsWith("/data/media/0/")) {
+            "/sdcard/" + persistentPath.removePrefix("/data/media/0/")
+        } else {
+            persistentPath
+        }
+
+        if (!env.cacheWritable) {
+            onLog("فایل به $scriptPath منتقل شد ✅ — چون /cache/recovery قابل نوشتن نبود، در منوی ${env.flavor} گزینه Install zip → $scriptPath را دستی انتخاب کنید.")
+            return "فایل به $scriptPath منتقل شد (آماده نصب دستی در ${env.flavor})"
+        }
+
+        val scriptResult = when {
+            env.supportsExtendedCmd -> {
+                onLog("ثبت اسکریپت CWM (/cache/recovery/extendedcommand) برای نصب خودکار $scriptPath...")
+                shell(
+                    "printf 'ui_print(\"OTG FlashTool: Installing $safeName...\");\\ninstall_zip(\"$scriptPath\");\\n' > /cache/recovery/extendedcommand && sync",
+                    timeoutMs = 8000
+                )
+                "CWM extendedcommand: install_zip(\"$scriptPath\")"
+            }
+            env.supportsOrs -> {
+                onLog("ثبت اسکریپت OpenRecoveryScript برای نصب خودکار $scriptPath...")
+                shell(
+                    "printf 'install $scriptPath\\n' > /cache/recovery/openrecoveryscript && sync",
+                    timeoutMs = 8000
+                )
+                "OpenRecoveryScript: install $scriptPath"
+            }
+            else -> {
+                onLog("ثبت اسکریپت AOSP Recovery (/cache/recovery/command) برای نصب $scriptPath...")
+                shell(
+                    "printf '--update_package=$scriptPath\\n' > /cache/recovery/command && sync",
+                    timeoutMs = 8000
+                )
+                "AOSP command: --update_package=$scriptPath"
+            }
+        }
+        onLog("اجرای ریبوت ریکاوری برای شروع نصب خودکار ($scriptResult)...")
+        runCatching { reboot("recovery") }
+        return "$scriptResult — ریکاوری در حال اجرای خودکار نصب است ✅"
+    }
+
+    /**
+     * Wipes /cache and Dalvik/ART cache across all custom recoveries:
+     * - TWRP-family: runs `twrp wipe cache && twrp wipe dalvik`
+     * - CWM / PhilZ / Carliv / AOSP / LineageOS: cleans mounted /cache (keeping /cache/recovery) & /data/dalvik-cache directly,
+     *   or queues `extendedcommand` (`format("/cache");`) / `--wipe_cache` + `reboot recovery`.
+     */
+    fun wipeCacheInRecovery(onLog: (String) -> Unit): String = synchronized(usbIoLock) {
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در حالت ADB Sideload امکان پاک‌سازی Cache نیست؛ ابتدا از Sideload خارج شوید.")
+        }
+        val env = detectRecoveryEnvironment(onLog)
+        if (env.hasTwrpCli) {
+            onLog("اجرای پاک‌سازی Cache و Dalvik در ${env.flavor} (twrp wipe)...")
+            val out = shell("twrp wipe cache 2>&1 && twrp wipe dalvik 2>&1", timeoutMs = 45000)
+            onLog(out.ifBlank { "پاک‌سازی Cache و Dalvik در ${env.flavor} کامل شد ✅" })
+            return out.ifBlank { "Wipe Cache & Dalvik OK (${env.flavor})" }
+        }
+
+        // Direct non-destructive clean of /cache contents (preserving /cache/recovery) + /data/dalvik-cache if mounted
+        onLog("پاک‌سازی مستقیم Cache و Dalvik در ${env.flavor}...")
+        val directOut = shell(
+            "mount /cache >/dev/null 2>&1 || true; " +
+                "CACHE_DONE=0; DALVIK_DONE=0; " +
+                "if [ -d /cache ]; then " +
+                "  for x in /cache/* /cache/.[!.]*; do " +
+                "    [ -e \"\$x\" ] || continue; " +
+                "    case \"\$x\" in /cache/recovery|/cache/lost+found) continue ;; esac; " +
+                "    rm -rf \"\$x\" >/dev/null 2>&1 || true; " +
+                "  done; CACHE_DONE=1; fi; " +
+                "if [ -d /data/dalvik-cache ]; then rm -rf /data/dalvik-cache/* >/dev/null 2>&1 && DALVIK_DONE=1; fi; " +
+                "sync; echo \"WIPE_STAT|cache=\$CACHE_DONE|dalvik=\$DALVIK_DONE\"",
+            timeoutMs = 20000
+        ).trim()
+
+        if (directOut.contains("cache=1")) {
+            val dalvikCleared = directOut.contains("dalvik=1")
+            val msg = if (dalvikCleared) {
+                "Cache و Dalvik در ${env.flavor} پاک‌سازی شدند ✅"
+            } else {
+                "پارتیشن Cache در ${env.flavor} پاک‌سازی شد ✅ (برای پاک‌سازی Dalvik در صورت رمزنگاری بودن /data، از منوی گوشی Mount Data را بزنید)"
+            }
+            onLog(msg)
+            return msg
+        }
+
+        if (env.cacheWritable && env.supportsExtendedCmd) {
+            shell("printf 'format(\"/cache\");\\n' > /cache/recovery/extendedcommand && sync", timeoutMs = 8000)
+            runCatching { reboot("recovery") }
+            val msg = "اسکریپت پاک‌سازی Cache (extendedcommand) برای ${env.flavor} ثبت و اجرا شد ✅"
+            onLog(msg)
+            return msg
+        }
+
+        if (env.cacheWritable) {
+            shell("printf '--wipe_cache\\n' > /cache/recovery/command && sync", timeoutMs = 8000)
+            runCatching { reboot("recovery") }
+            val msg = "فرمان --wipe_cache در ${env.flavor} ثبت و ریکاوری ریبوت شد ✅"
+            onLog(msg)
+            return msg
+        }
+
+        throw IllegalStateException("پارتیشن /cache در ${env.flavor} قفل یا Mount نشده است؛ از منوی خود ریکاوری Mount /cache را فعال کنید.")
     }
 
     fun installApk(
@@ -989,8 +1247,9 @@ class AdbProtocol(
 
     /**
      * Sends a flashable .zip to a target device in Recovery ADB Sideload mode (`sideload::`).
-     * Supports AOSP `sideload-host:<size>:<block_size>` (ADB >= 1.0.32), `sideload-v2:<size>`,
-     * and legacy `sideload:<size>` with buffered RX handling.
+     * Automatically prioritizes legacy `sideload:<size>` on CWM/PhilZ/Carliv/Android 4.x `minadbd`
+     * (when banner lacks `features=` and maxdata <= 4096), or `sideload-host:<size>:<block_size>` on modern
+     * recoveries (TWRP / OrangeFox / PBRP / SHRP / LineageOS / AOSP), strictly verifying exact bytes sent!
      */
     fun sideloadUri(
         resolver: ContentResolver,
@@ -1007,7 +1266,7 @@ class AdbProtocol(
         if (adbMode == "recovery") {
             throw IllegalStateException(
                 "گوشی اکنون در منوی اصلی ریکاوری (recovery::) است، نه حالت Sideload!\n" +
-                    "می‌توانید از دکمه «ارسال و نصب مستقیم در TWRP» استفاده کنید یا دکمه «ورود خودکار به Sideload» را بزنید."
+                    "می‌توانید از دکمه «ارسال و نصب مستقیم در ریکاوری کاستوم» استفاده کنید یا وارد Sideload شوید."
             )
         }
         validateRecoveryFlashablePackage(resolver, uri, fileName, onLog)
@@ -1015,36 +1274,20 @@ class AdbProtocol(
 
         val blockSize = 65536
         val wrteLimit = safeBulkChunkLen(min(remoteMaxData, SAFE_WRTE_MAX_DATA).coerceAtLeast(1024))
-        val localId = localIdCounter++
-        onLog("شروع ADB Sideload (sideload-host:$effectiveSize:$blockSize · wrte=${wrteLimit}B · maxdata=$remoteMaxData)...")
-        sendPacket(A_OPEN, localId, 0, "sideload-host:$effectiveSize:$blockSize\u0000".toByteArray(Charsets.US_ASCII))
+        val isLegacyMinadbd = !banner.contains("features=", ignoreCase = true) && remoteMaxData <= 4096
 
-        var openResp = readPacket(30000, isCancelled)
-        while (openResp.arg1 != localId) {
-            openResp = readPacket(30000, isCancelled)
-        }
-
-        if (openResp.cmd == A_CLSE) {
-            runCatching { sendPacket(A_CLSE, localId, openResp.arg0) }
-            onLog("حالت sideload-host پشتیبانی نشد — تلاش با حالت کلاسیک sideload:$effectiveSize...")
-            val legacyId = localIdCounter++
-            sendPacket(A_OPEN, legacyId, 0, "sideload:$effectiveSize\u0000".toByteArray(Charsets.US_ASCII))
-            var legResp = readPacket(20000, isCancelled)
-            while (legResp.arg1 != legacyId) {
-                legResp = readPacket(20000, isCancelled)
-            }
-            if (legResp.cmd != A_OKAY) {
-                throw IllegalStateException(
-                    "گوشی مقصد در حالت ADB Sideload نیست (در TWRP وارد Advanced → ADB Sideload شوید، کد: 0x%X)."
-                        .format(legResp.cmd)
-                )
-            }
-            val remoteId = legResp.arg0
+        fun runLegacySideload(legacyId: Int, remoteId: Int) {
+            onLog("پروتکل Sideload کلاسیک باز شد (legacyId=$legacyId · remoteId=$remoteId · chunk=${wrteLimit}B) — شروع انتقال...")
+            var sentTotal = 0L
+            var closedEarly = false
+            val remoteMessages = StringBuilder()
+            var lastLogPctBucket = -1
+            var lastUiReportAt = 0L
+            var ackedFirst = false
             try {
                 resolver.openInputStream(uri)?.let { raw ->
                     BufferedInputStream(raw, 256 * 1024).use { input ->
                         val buf = ByteArray(wrteLimit)
-                        var sentTotal = 0L
                         while (sentTotal < effectiveSize) {
                             if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
                             val wantNow = safeBulkChunkLen(min(buf.size.toLong(), effectiveSize - sentTotal).toInt())
@@ -1052,26 +1295,163 @@ class AdbProtocol(
                             if (n <= 0) break
                             val chunk = if (n == buf.size) buf else buf.copyOf(n)
                             sendPacket(A_WRTE, legacyId, remoteId, chunk)
-                            var ack = readPacket(60000, isCancelled)
-                            while (ack.arg1 != legacyId) ack = readPacket(60000, isCancelled)
-                            if (ack.cmd == A_CLSE) break
+
+                            var chunkAcked = false
+                            while (!chunkAcked && !closedEarly) {
+                                val ack = readPacket(60000, isCancelled)
+                                if (ack.arg1 != legacyId) continue
+                                when (ack.cmd) {
+                                    A_OKAY -> chunkAcked = true
+                                    A_WRTE -> {
+                                        if (ack.arg0 != 0) {
+                                            runCatching { sendPacket(A_OKAY, legacyId, ack.arg0) }
+                                        }
+                                        val txt = String(ack.payload, Charsets.UTF_8)
+                                            .trim('\u0000', ' ', '\r', '\n')
+                                        if (txt.isNotBlank()) {
+                                            if (remoteMessages.length < 240) {
+                                                if (remoteMessages.isNotEmpty()) remoteMessages.append(" | ")
+                                                remoteMessages.append(txt)
+                                            }
+                                            onLog("پیام ریکاوری: $txt")
+                                            if (txt.contains("FAIL", ignoreCase = true)) {
+                                                closedEarly = true
+                                            }
+                                        }
+                                    }
+                                    A_CLSE -> {
+                                        closedEarly = true
+                                    }
+                                }
+                            }
+                            if (closedEarly) break
+
                             sentTotal += n
-                            onProgress(min(sentTotal, effectiveSize), effectiveSize)
+                            if (!ackedFirst) {
+                                ackedFirst = true
+                                onLog("اولین بسته Sideload کلاسیک تایید شد (${n}B) ✅ — در حال ارسال فایل...")
+                            }
+                            val now = System.currentTimeMillis()
+                            val pct = ((sentTotal * 100L) / effectiveSize).toInt().coerceIn(0, 100)
+                            val bucket = pct / 25
+                            if (bucket > lastLogPctBucket && pct > 0) {
+                                lastLogPctBucket = bucket
+                                onLog("پیشرفت ADB Sideload کلاسیک: $pct% ($sentTotal / $effectiveSize بایت)")
+                            }
+                            if (now - lastUiReportAt >= 120L || sentTotal == effectiveSize) {
+                                lastUiReportAt = now
+                                onProgress(min(sentTotal, effectiveSize), effectiveSize)
+                            }
                         }
                     }
                 } ?: throw IllegalStateException("امکان خواندن فایل زیپ وجود ندارد.")
-                onLog("ارسال فایل ADB Sideload (حالت کلاسیک) کامل شد.")
+
+                // Check for any trailing error/status packet from minadbd before concluding
+                while (true) {
+                    val tail = runCatching { readPacket(if (sentTotal >= effectiveSize) 1500 else 250) }.getOrNull() ?: break
+                    if (tail.arg1 != legacyId) continue
+                    if (tail.cmd == A_WRTE) {
+                        if (tail.arg0 != 0) {
+                            runCatching { sendPacket(A_OKAY, legacyId, tail.arg0) }
+                        }
+                        val txt = String(tail.payload, Charsets.UTF_8).trim('\u0000', ' ', '\r', '\n')
+                        if (txt.isNotBlank()) {
+                            if (remoteMessages.length < 240) {
+                                if (remoteMessages.isNotEmpty()) remoteMessages.append(" | ")
+                                remoteMessages.append(txt)
+                            }
+                            onLog("وضعیت پایانی ریکاوری: $txt")
+                        }
+                    } else if (tail.cmd == A_CLSE) {
+                        break
+                    }
+                }
+
+                if (sentTotal < effectiveSize || remoteMessages.toString().contains("FAIL", ignoreCase = true)) {
+                    val detail = buildString {
+                        append("ارسال‌شده=$sentTotal/$effectiveSize بایت")
+                        if (closedEarly) append(" · کانال توسط minadbd ریکاوری بسته شد (A_CLSE)")
+                        if (remoteMessages.isNotEmpty()) append(" · پاسخ=${remoteMessages}")
+                    }
+                    throw IllegalStateException(
+                        "انتقال ADB Sideload (حالت کلاسیک) نیمه‌کاره رد شد ($detail).\n" +
+                            "• در ریکاوری‌های قدیمی (CWM / PhilZ / Carliv): فایل‌های بزرگ‌تر از حافظه موقت /tmp در حالت Sideload رد می‌شوند، یا باید در گوشی دوباره گزینه Install zip from sideload را بزنید.\n" +
+                            "• راه‌حل قطعی برای CWM/PhilZ: از Sideload خارج شوید و فایل زیپ را با «ADB Push» به /sdcard/OTG_Flash/ بفرستید و از «Install zip from sdcard» فلش کنید."
+                    )
+                }
+
+                onProgress(effectiveSize, effectiveSize)
+                onLog("ارسال کامل فایل با ADB Sideload کلاسیک انجام شد ($sentTotal بایت) ✅ — در حال نصب روی ریکاوری...")
             } finally {
-                runCatching { sendPacket(A_CLSE, legacyId, remoteId) }
+                if (remoteId != 0) {
+                    runCatching { sendPacket(A_CLSE, legacyId, remoteId) }
+                }
             }
+        }
+
+        val localId = localIdCounter++
+        val primaryService = if (isLegacyMinadbd) {
+            onLog("تشخیص حالت کلاسیک بدون features (maxdata=$remoteMaxData) — شروع مستقیم sideload:$effectiveSize (wrte=${wrteLimit}B)...")
+            "sideload:$effectiveSize"
+        } else {
+            onLog("شروع ADB Sideload (sideload-host:$effectiveSize:$blockSize · wrte=${wrteLimit}B · maxdata=$remoteMaxData)...")
+            "sideload-host:$effectiveSize:$blockSize"
+        }
+
+        sendPacket(A_OPEN, localId, 0, "$primaryService\u0000".toByteArray(Charsets.US_ASCII))
+        var openResp = readPacket(30000, isCancelled)
+        while (openResp.arg1 != localId) {
+            openResp = readPacket(30000, isCancelled)
+        }
+
+        if (isLegacyMinadbd && openResp.cmd == A_OKAY && openResp.arg0 != 0) {
+            runLegacySideload(localId, openResp.arg0)
             return@synchronized
+        }
+
+        if (openResp.cmd == A_CLSE) {
+            if (openResp.arg0 != 0) {
+                runCatching { sendPacket(A_CLSE, localId, openResp.arg0) }
+            }
+            val fallbackService = if (isLegacyMinadbd) {
+                "sideload-host:$effectiveSize:$blockSize"
+            } else {
+                "sideload:$effectiveSize"
+            }
+            onLog("سرویس $primaryService توسط ریکاوری پذیرفته نشد — تلاش با $fallbackService...")
+            val fbId = localIdCounter++
+            sendPacket(A_OPEN, fbId, 0, "$fallbackService\u0000".toByteArray(Charsets.US_ASCII))
+            var fbResp = readPacket(20000, isCancelled)
+            while (fbResp.arg1 != fbId) {
+                fbResp = readPacket(20000, isCancelled)
+            }
+            if (fbResp.cmd != A_OKAY || fbResp.arg0 == 0) {
+                if (fbResp.arg0 != 0) {
+                    runCatching { sendPacket(A_CLSE, fbId, fbResp.arg0) }
+                }
+                throw IllegalStateException(
+                    "ریکاورى آماده دریافت Sideload نیست (پاسخ 0x%X). مطمئن شوید روی صفحه گوشی وارد بخش «ADB Sideload» شده‌اید و اگر قبلاً بسته شده، دوباره وارد شوید."
+                        .format(fbResp.cmd)
+                )
+            }
+            if (!isLegacyMinadbd) {
+                runLegacySideload(fbId, fbResp.arg0)
+                return@synchronized
+            } else {
+                // Fall through into sideload-host block engine below using fbId / fbResp.arg0
+                openResp = fbResp
+            }
         }
 
         if (openResp.cmd != A_OKAY) {
             throw IllegalStateException("گوشی مقصد آماده دریافت Sideload نیست (کد پاسخ: 0x%X).".format(openResp.cmd))
         }
-
+        val hostLocalId = if (openResp.arg1 != 0) openResp.arg1 else localId
         val remoteId = openResp.arg0
+        if (remoteId == 0) {
+            throw IllegalStateException("شناسه کانال Sideload نامعتبر است (remoteId=0).")
+        }
+
         val ctrlByteQueue = ArrayDeque<Byte>()
         var remoteClosed = false
         var sentBlocksBytes = 0L
@@ -1083,11 +1463,11 @@ class AdbProtocol(
         fun waitForOkayAndQueueWrte(timeoutMs: Int = 60000) {
             while (true) {
                 val pkt = readPacket(timeoutMs, isCancelled)
-                if (pkt.arg1 != localId) continue
+                if (pkt.arg1 != hostLocalId) continue
                 when (pkt.cmd) {
                     A_OKAY -> return
                     A_WRTE -> {
-                        sendPacket(A_OKAY, localId, remoteId)
+                        sendPacket(A_OKAY, hostLocalId, remoteId)
                         enqueueControlBytes(pkt.payload)
                     }
                     A_CLSE -> {
@@ -1103,10 +1483,10 @@ class AdbProtocol(
                 if (remoteClosed) return "DONEDONE"
                 if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
                 val pkt = readPacket(180000, isCancelled)
-                if (pkt.arg1 != localId) continue
+                if (pkt.arg1 != hostLocalId) continue
                 when (pkt.cmd) {
                     A_WRTE -> {
-                        sendPacket(A_OKAY, localId, remoteId)
+                        sendPacket(A_OKAY, hostLocalId, remoteId)
                         enqueueControlBytes(pkt.payload)
                     }
                     A_CLSE -> {
@@ -1151,13 +1531,13 @@ class AdbProtocol(
                     if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
                     val msg = nextControlMessage()
                     if (msg == "DONEDONE") {
-                        runCatching { sendPacket(A_CLSE, localId, remoteId) }
+                        runCatching { sendPacket(A_CLSE, hostLocalId, remoteId) }
                         onProgress(effectiveSize, effectiveSize)
                         onLog("ADB Sideload با موفقیت روی ریکاورى تمام شد (DONEDONE).")
                         return@synchronized
                     }
                     if (msg == "FAILFAIL") {
-                        runCatching { sendPacket(A_CLSE, localId, remoteId) }
+                        runCatching { sendPacket(A_CLSE, hostLocalId, remoteId) }
                         throw IllegalStateException("ریکاورى مقصد فایل را رد کرد (FAILFAIL).")
                     }
                     val blockIdx = msg.toLongOrNull()
@@ -1232,7 +1612,7 @@ class AdbProtocol(
                         if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
                         val partLen = safeBulkChunkLen(min(wrteLimit, payload.size - pos))
                         val part = if (pos == 0 && partLen == payload.size) payload else payload.copyOfRange(pos, pos + partLen)
-                        sendPacket(A_WRTE, localId, remoteId, part)
+                        sendPacket(A_WRTE, hostLocalId, remoteId, part)
                         waitForOkayAndQueueWrte()
                         pos += partLen
                         val now = System.currentTimeMillis()
@@ -1245,7 +1625,7 @@ class AdbProtocol(
                     onProgress(sentBlocksBytes, effectiveSize)
                 }
             } catch (ce: CancellationException) {
-                runCatching { sendPacket(A_CLSE, localId, remoteId) }
+                runCatching { sendPacket(A_CLSE, hostLocalId, remoteId) }
                 throw ce
             } finally {
                 closeSeqStream()

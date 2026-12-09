@@ -171,7 +171,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.12"
+private const val APP_VERSION_LABEL = "v3.2.13"
 
 data class PickedFile(
     val uri: Uri,
@@ -2199,9 +2199,10 @@ class MainActivity : ComponentActivity() {
                         onAdbCommandChange = { adbCommand = it },
                         adbOutput = adbOutput,
                         onRunAdbShell = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     addLog("adb shell > $adbCommand")
                                     val res = withContext(Dispatchers.IO) { adb.shell(adbCommand) }
@@ -2216,10 +2217,11 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onAdbReboot = { target ->
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
                             val targetLabel = target.ifBlank { s.adbRestartBtn }
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     addLog("ADB reboot -> ${target.ifBlank { "system" }}")
                                     withContext(Dispatchers.IO) { adb.reboot(target) }
@@ -2235,9 +2237,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onAdbRebootSafeMode = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     val outcome = withContext(Dispatchers.IO) {
                                         adb.rebootToSafeMode { addLog(it) }
@@ -2270,19 +2273,20 @@ class MainActivity : ComponentActivity() {
                         },
                         onClearRecoveryZip = {
                             recoveryZipFile = null
-                            addLog("فایل TWRP از انتخاب حذف شد.")
+                            addLog("فایل ریکاوری کاستوم از انتخاب حذف شد.")
                         },
                         onDirectFlashRecoveryZip = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
                             val zipFile = recoveryZipFile ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
                                 resetOperationCancellation()
-                                isBusy = true
                                 progressFraction = 0f
-                                progressLabel = "TWRP Direct Flash (${zipFile.name})"
+                                progressLabel = "Custom Recovery Flash (${zipFile.name})"
                                 FlashForegroundService.update(
                                     this@MainActivity,
-                                    "TWRP Flash (${zipFile.name})",
+                                    "Recovery Flash (${zipFile.name})",
                                     s.notifFlashKeepConnected,
                                     1
                                 )
@@ -2302,7 +2306,7 @@ class MainActivity : ComponentActivity() {
                                                     lastPct = pct
                                                     FlashForegroundService.update(
                                                         this@MainActivity,
-                                                        "TWRP Flash ($pct%)",
+                                                        "Recovery Flash ($pct%)",
                                                         s.notifFlashKeepConnected,
                                                         pct
                                                     )
@@ -2328,11 +2332,11 @@ class MainActivity : ComponentActivity() {
                                     isStatusError = false
                                     statusMessage = s.operationCancelledMsg
                                 } catch (e: Exception) {
-                                    addLog("TWRP direct flash error: ${e.message}")
+                                    addLog("Recovery direct flash error: ${e.message}")
                                     progressFraction = 0f
                                     progressLabel = ""
                                     isStatusError = true
-                                    statusMessage = e.message ?: "TWRP Flash Error"
+                                    statusMessage = e.message ?: "Recovery Flash Error"
                                 } finally {
                                     FlashForegroundService.stop(this@MainActivity)
                                     resetOperationCancellation()
@@ -2341,26 +2345,30 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onStartTwrpSideload = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     val out = withContext(Dispatchers.IO) {
                                         adb.enterTwrpSideload { addLog(it) }
                                     }
                                     adbOutput = out
+                                    isStatusError = false
                                 } catch (e: Exception) {
-                                    addLog("TWRP Sideload error: ${e.message}")
-                                    statusMessage = e.message ?: "TWRP Sideload Error"
+                                    addLog("Recovery Sideload trigger error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Recovery Sideload Error"
                                 } finally {
                                     isBusy = false
                                 }
                             }
                         },
                         onCancelTwrpSideload = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     val out = withContext(Dispatchers.IO) {
                                         adb.cancelSideloadWait { addLog(it) }
@@ -2378,19 +2386,21 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onWipeRecoveryCache = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
-                                    addLog("ارسال فرمان پاک‌سازی Cache و Dalvik در ریکاوری...")
                                     val out = withContext(Dispatchers.IO) {
-                                        adb.shell("twrp wipe cache && twrp wipe dalvik")
+                                        adb.wipeCacheInRecovery { addLog(it) }
                                     }
                                     adbOutput = out.ifBlank { s.twrpWipeCacheDone }
+                                    isStatusError = false
                                     statusMessage = s.twrpWipeCacheDone
-                                    addLog(adbOutput)
                                 } catch (e: Exception) {
-                                    addLog("Wipe error: ${e.message}")
+                                    addLog("Wipe Cache error: ${e.message}")
+                                    isStatusError = true
+                                    statusMessage = e.message ?: "Wipe Cache Error"
                                 } finally {
                                     isBusy = false
                                 }
@@ -2406,12 +2416,13 @@ class MainActivity : ComponentActivity() {
                             addLog("فایل ADB Push از انتخاب حذف شد.")
                         },
                         onSendAdbPush = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
                             val srcFile = adbPushFile ?: return@AdbFastbootTab
                             val remotePath = adbPushRemotePath.trim().ifBlank { "/sdcard/Download/${srcFile.name}" }
+                            isBusy = true
                             scope.launch {
                                 resetOperationCancellation()
-                                isBusy = true
                                 progressFraction = 0f
                                 progressLabel = "ADB Push (${srcFile.name})"
                                 FlashForegroundService.update(
@@ -2495,13 +2506,14 @@ class MainActivity : ComponentActivity() {
                             addLog("فایل بازگردانی ریکاوری از انتخاب حذف شد.")
                         },
                         onRestoreRecovery = {
+                            if (isBusy) return@AdbFastbootTab
                             val srcFile = recoveryRestoreFile ?: return@AdbFastbootTab
                             val adb = activeAdb
                             val fb = activeFastboot
                             if (adb == null && fb == null) return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
                                 resetOperationCancellation()
-                                isBusy = true
                                 progressFraction = 0f
                                 progressLabel = "${s.recoveryRestoreStartBtn} (${srcFile.name})"
                                 FlashForegroundService.update(
@@ -2604,9 +2616,10 @@ class MainActivity : ComponentActivity() {
                             addLog("فایل ایمیج Fastboot از انتخاب حذف شد.")
                         },
                         onInspectFastbootVars = {
+                            if (isBusy) return@AdbFastbootTab
                             val fb = activeFastboot ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     val info = withContext(Dispatchers.IO) { fb.inspectVariables { addLog(it) } }
                                     fastbootInfo = info
@@ -2622,12 +2635,13 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onFastbootFlash = {
+                            if (isBusy) return@AdbFastbootTab
                             val fb = activeFastboot ?: return@AdbFastbootTab
                             val file = fastbootFile ?: return@AdbFastbootTab
                             val part = fastbootPartition.trim().ifBlank { "boot" }
+                            isBusy = true
                             scope.launch {
                                 resetOperationCancellation()
-                                isBusy = true
                                 progressFraction = 0f
                                 progressLabel = s.notifFastbootTitle(part)
                                 FlashForegroundService.update(
@@ -2691,9 +2705,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onFastbootCommand = { cmd ->
+                            if (isBusy) return@AdbFastbootTab
                             val fb = activeFastboot ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     addLog("fastboot > $cmd")
                                     val r = withContext(Dispatchers.IO) { fb.sendCommand(cmd) }
@@ -2711,9 +2726,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onFastbootEnterEdl = {
+                            if (isBusy) return@AdbFastbootTab
                             val fb = activeFastboot ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     withContext(Dispatchers.IO) { fb.enterEdl { addLog(it) } }
                                     isStatusError = false
@@ -2731,9 +2747,10 @@ class MainActivity : ComponentActivity() {
                         onSamCscCodeChange = { samCscInput = it.uppercase().take(3) },
                         samAtInfo = samAtInfo,
                         onReadSamAtInfo = {
+                            if (isBusy) return@AdbFastbootTab
                             val modem = activeAtModem ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     val info = withContext(Dispatchers.IO) { modem.probeDeviceInfo { addLog(it) } }
                                     samAtInfo = info
@@ -2749,9 +2766,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onChangeSamCsc = { targetCsc ->
+                            if (isBusy) return@AdbFastbootTab
                             val modem = activeAtModem ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     val updated = withContext(Dispatchers.IO) { modem.changeCsc(targetCsc) { addLog(it) } }
                                     val refreshed = withContext(Dispatchers.IO) {
@@ -2770,9 +2788,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onRebootSamAt = {
+                            if (isBusy) return@AdbFastbootTab
                             val modem = activeAtModem ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
-                                isBusy = true
                                 try {
                                     withContext(Dispatchers.IO) { modem.rebootDevice { addLog(it) } }
                                     isStatusError = false
@@ -2819,11 +2838,12 @@ class MainActivity : ComponentActivity() {
                             addLog("فایل Sideload از انتخاب حذف شد.")
                         },
                         onStartSideload = {
+                            if (isBusy) return@AdbFastbootTab
                             val adb = activeAdb ?: return@AdbFastbootTab
                             val zipFile = sideloadZipFile ?: return@AdbFastbootTab
+                            isBusy = true
                             scope.launch {
                                 resetOperationCancellation()
-                                isBusy = true
                                 progressFraction = 0f
                                 progressLabel = "ADB Sideload (${zipFile.name})"
                                 FlashForegroundService.update(
@@ -4170,14 +4190,22 @@ class MainActivity : ComponentActivity() {
         var pendingEdlTarget by remember { mutableStateOf<String?>(null) }
         var showOtherToolsInSideload by remember(isSideloadMode) { mutableStateOf(false) }
         var sideloadAutoSynced by remember(isSideloadMode) { mutableStateOf(false) }
+        var autoSyncHandledForSession by remember(isSideloadMode) { mutableStateOf(false) }
 
-        LaunchedEffect(isSideloadMode, recoveryZipFile, sideloadZipFile) {
-            if (isSideloadMode && sideloadZipFile == null && recoveryZipFile != null) {
+        LaunchedEffect(isSideloadMode, recoveryZipFile) {
+            if (isSideloadMode && !autoSyncHandledForSession && sideloadZipFile == null && recoveryZipFile != null) {
                 val lowerName = recoveryZipFile.name.lowercase(Locale.US)
                 if (lowerName.endsWith(".zip") || lowerName.endsWith(".apk")) {
+                    autoSyncHandledForSession = true
                     onSyncRecoveryZipToSideload(recoveryZipFile)
                     sideloadAutoSynced = true
                 }
+            }
+        }
+
+        LaunchedEffect(sideloadZipFile) {
+            if (sideloadZipFile == null || sideloadZipFile != recoveryZipFile) {
+                sideloadAutoSynced = false
             }
         }
 
@@ -4256,7 +4284,11 @@ class MainActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             OutlinedButton(
-                                onClick = onPickSideloadZip,
+                                onClick = {
+                                    sideloadAutoSynced = false
+                                    autoSyncHandledForSession = true
+                                    onPickSideloadZip()
+                                },
                                 enabled = !isBusy,
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -4270,7 +4302,13 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                             if (sideloadZipFile != null && !isBusy) {
-                                IconButton(onClick = onClearSideloadZip) {
+                                IconButton(
+                                    onClick = {
+                                        sideloadAutoSynced = false
+                                        autoSyncHandledForSession = true
+                                        onClearSideloadZip()
+                                    }
+                                ) {
                                     Icon(
                                         Icons.Default.Close,
                                         contentDescription = s.clearBtn,
@@ -5380,7 +5418,11 @@ class MainActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             OutlinedButton(
-                                onClick = onPickSideloadZip,
+                                onClick = {
+                                    sideloadAutoSynced = false
+                                    autoSyncHandledForSession = true
+                                    onPickSideloadZip()
+                                },
                                 enabled = !isBusy,
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -5394,7 +5436,13 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                             if (sideloadZipFile != null && !isBusy) {
-                                IconButton(onClick = onClearSideloadZip) {
+                                IconButton(
+                                    onClick = {
+                                        sideloadAutoSynced = false
+                                        autoSyncHandledForSession = true
+                                        onClearSideloadZip()
+                                    }
+                                ) {
                                     Icon(
                                         Icons.Default.Close,
                                         contentDescription = s.clearBtn,
