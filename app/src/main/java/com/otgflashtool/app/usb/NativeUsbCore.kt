@@ -93,6 +93,14 @@ object UsbDriverRegistry {
                 "Xiaomi / Mi Fastboot Bootloader Driver"
             vid == 0x2D95 && protocol == DetectedProtocol.FASTBOOT ->
                 "Vivo / iQOO Fastboot Bootloader Driver"
+            vid == 0x12D1 && pid == 0x3609 ->
+                "Huawei / Honor Kirin USB COM 1.0 (Testpoint / Unbrick)"
+            vid == 0x12D1 && protocol == DetectedProtocol.FASTBOOT ->
+                "Huawei / Honor Bootloader Fastboot Driver"
+            vid == 0x12D1 && protocol == DetectedProtocol.ADB ->
+                "Huawei / Honor HDB & ADB Driver"
+            vid == 0x12D1 && pid in setOf(0x107E, 0x107F, 0x1051, 0x1052, 0x1038) ->
+                "Huawei / Honor HiSuite / Upgrade Service Driver"
             vid == 0x05C6 && pid == 0x9008 ->
                 "Qualcomm HS-USB QDLoader 9008 (EDL)"
             vid == 0x05C6 && protocol == DetectedProtocol.ADB ->

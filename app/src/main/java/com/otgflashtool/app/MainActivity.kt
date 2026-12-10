@@ -128,11 +128,24 @@ import com.otgflashtool.app.protocol.DownloadModeRebootMode
 import com.otgflashtool.app.protocol.DownloadModeSlotInput
 import com.otgflashtool.app.protocol.FastbootDeviceInfo
 import com.otgflashtool.app.protocol.FastbootProtocol
+import com.otgflashtool.app.protocol.HuaweiFastbootDeviceInfo
+import com.otgflashtool.app.protocol.HuaweiHonorProtocol
+import com.otgflashtool.app.protocol.HuaweiUpdatePartitionEntry
 import com.otgflashtool.app.protocol.PitEntry
 import com.otgflashtool.app.protocol.SamsungAtDeviceInfo
 import com.otgflashtool.app.protocol.SamsungAtModemProtocol
 import com.otgflashtool.app.protocol.ScannedPartitionItem
+import com.otgflashtool.app.root.MultiFlashQueueItem
+import com.otgflashtool.app.root.MultiFlashTargetMode
+import com.otgflashtool.app.root.PostQueueRebootAction
+import com.otgflashtool.app.root.QueueItemType
+import com.otgflashtool.app.root.RootEngine
+import com.otgflashtool.app.root.RootStatusInfo
 import com.otgflashtool.app.service.FlashForegroundService
+import com.otgflashtool.app.tools.CustomRomRecoveryEngine
+import com.otgflashtool.app.tools.InAppBridgeAction
+import com.otgflashtool.app.tools.OnlineAvailabilityResult
+import com.otgflashtool.app.ui.RootAndToolkitTab
 import com.otgflashtool.app.usb.DetectedProtocol
 import com.otgflashtool.app.usb.NativeUsbCore
 import com.otgflashtool.app.usb.UsbBinding
@@ -160,6 +173,7 @@ private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v1"
 private const val KEY_LANGUAGE = "app_language_code"
 private const val KEY_LANGUAGE_CHOSEN = "app_language_chosen"
 private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+private const val KEY_ROOT_OPT_IN = "root_opt_in_enabled_v1"
 private const val KEY_NOTIF_PROMPTED = "notif_prompted_v1"
 private const val KEY_LAST_CRASH_TRACE = "last_crash_trace_v1"
 private const val GITHUB_REPO_URL = "https://github.com/MasterTeniment/otg-flasher"
@@ -171,7 +185,7 @@ private const val FACEBOOK_URL = "https://www.facebook.com/share/1A6BybCG6b/"
 private const val TELEGRAM_URL = "https://t.me/TenimentApps"
 private const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases/latest"
 private const val DEVELOPER_EMAIL = "masterteniment@gmail.com"
-private const val APP_VERSION_LABEL = "v3.2.14"
+private const val APP_VERSION_LABEL = "v3.3.0"
 
 data class PickedFile(
     val uri: Uri,
@@ -236,6 +250,7 @@ class MainActivity : ComponentActivity() {
     private var bugReportNote by mutableStateOf("")
     private var lastCrashTraceState by mutableStateOf<String?>(null)
     private var showCrashDialog by mutableStateOf(false)
+    private var rootStatusState by mutableStateOf(RootStatusInfo())
 
     private val timeFormatLock = Any()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -360,6 +375,9 @@ class MainActivity : ComponentActivity() {
         val langChosen = prefs.getBoolean(KEY_LANGUAGE_CHOSEN, false)
         disclaimerAlreadyAccepted = prefs.getBoolean(KEY_DISCLAIMER_ACCEPTED, false)
         autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        val savedRootOptIn = prefs.getBoolean(KEY_ROOT_OPT_IN, false)
+        // Strictly opt-in: NEVER run `su` on launch; only mirror stored preference toggle state.
+        rootStatusState = RootStatusInfo(optInEnabled = savedRootOptIn, checked = false, isGranted = false)
         val savedCrashTrace = prefs.getString(KEY_LAST_CRASH_TRACE, null)?.takeIf { it.isNotBlank() }
         if (savedCrashTrace != null) {
             lastCrashTraceState = savedCrashTrace
@@ -488,6 +506,38 @@ class MainActivity : ComponentActivity() {
             .edit()
             .putBoolean(KEY_AUTO_CHECK_UPDATES, enabled)
             .apply()
+    }
+
+    private fun toggleRootOptIn(enabled: Boolean) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ROOT_OPT_IN, enabled)
+            .apply()
+        if (!enabled) {
+            rootStatusState = RootStatusInfo(optInEnabled = false, checked = false, isGranted = false)
+            addLog("دسترسی اختیاری روت غیرفعال شد.")
+        } else {
+            rootStatusState = rootStatusState.copy(optInEnabled = true, checked = false, errorDetail = "")
+            addLog("دسترسی اختیاری روت فعال شد؛ بررسی مجوز su...")
+            probeRootAccessAsync()
+        }
+    }
+
+    private fun probeRootAccessAsync() {
+        if (!rootStatusState.optInEnabled) return
+        Thread {
+            val probed = RootEngine.probeRootStatus(true) { msg -> addLog(msg) }
+            runOnUiThread {
+                rootStatusState = probed
+                if (probed.isGranted) {
+                    isStatusError = false
+                    statusMessage = "Root ${probed.suManager} (${probed.suVersion}) فعال شد ✅"
+                } else {
+                    isStatusError = true
+                    statusMessage = probed.errorDetail.ifBlank { "مجوز Root تایید نشد" }
+                }
+            }
+        }.start()
     }
 
     private fun runUpdateCheck(quiet: Boolean = false) {
@@ -1067,6 +1117,23 @@ class MainActivity : ComponentActivity() {
         var showSafBrowserDialog by remember { mutableStateOf(false) }
         var safBrowserEntries by remember { mutableStateOf<List<SafTreeFileEntry>>(emptyList()) }
 
+        // Root + Flashify Multi-File Queue + Custom Recovery/ROM Finder + Huawei/Honor states
+        val queueItems = remember { mutableStateListOf<MultiFlashQueueItem>() }
+        var queueTargetMode by remember { mutableStateOf(MultiFlashTargetMode.HOST_ROOTED) }
+        var queueBackupBeforeFlash by remember { mutableStateOf(true) }
+        var queueWipeCacheAfterZips by remember { mutableStateOf(true) }
+        var queuePostReboot by remember { mutableStateOf(PostQueueRebootAction.NONE) }
+
+        val hostSpecProfile = remember { CustomRomRecoveryEngine.detectHostProfile(this@MainActivity) }
+        var onlineCheckResult by remember { mutableStateOf<OnlineAvailabilityResult?>(null) }
+        var isCheckingOnlineAvail by remember { mutableStateOf(false) }
+
+        var huaweiFbInfo by remember { mutableStateOf<HuaweiFastbootDeviceInfo?>(null) }
+        var huaweiUpdateUri by remember { mutableStateOf<Uri?>(null) }
+        var huaweiUpdateFileName by remember { mutableStateOf("") }
+        var huaweiUpdateEntries by remember { mutableStateOf<List<HuaweiUpdatePartitionEntry>>(emptyList()) }
+        var pendingHuaweiExtractEntry by remember { mutableStateOf<HuaweiUpdatePartitionEntry?>(null) }
+
         val notifPermissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
         ) { granted ->
@@ -1422,6 +1489,122 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val queueMultiPickerReplace = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenMultipleDocuments()
+        ) { uris ->
+            if (uris.isNotEmpty()) {
+                queueItems.clear()
+                uris.forEachIndexed { idx, uri ->
+                    val picked = resolvePickedFile(uri)
+                    queueItems.add(
+                        MultiFlashQueueItem(
+                            id = "${System.currentTimeMillis()}_${idx}_${picked.name}",
+                            uri = picked.uri,
+                            name = picked.name,
+                            size = picked.size,
+                            type = RootEngine.classifyQueueFile(picked.name),
+                            enabled = true
+                        )
+                    )
+                }
+                addLog("صف چندگانه Flashify: ${uris.size} فایل هم‌زمان انتخاب شد ✅")
+            }
+        }
+
+        val queueMultiPickerAppend = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenMultipleDocuments()
+        ) { uris ->
+            if (uris.isNotEmpty()) {
+                uris.forEachIndexed { idx, uri ->
+                    val picked = resolvePickedFile(uri)
+                    queueItems.add(
+                        MultiFlashQueueItem(
+                            id = "${System.currentTimeMillis()}_add_${idx}_${picked.name}",
+                            uri = picked.uri,
+                            name = picked.name,
+                            size = picked.size,
+                            type = RootEngine.classifyQueueFile(picked.name),
+                            enabled = true
+                        )
+                    )
+                }
+                addLog("${uris.size} فایل به انتهای صف اضافه شد ✅")
+            }
+        }
+
+        val huaweiUpdatePicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                val picked = resolvePickedFile(uri)
+                huaweiUpdateUri = picked.uri
+                huaweiUpdateFileName = picked.name
+                scope.launch {
+                    isBusy = true
+                    progressFraction = 0.25f
+                    progressLabel = "اسکن ${picked.name}..."
+                    try {
+                        val entries = withContext(Dispatchers.IO) {
+                            HuaweiHonorProtocol.inspectUpdateApp(contentResolver, picked.uri) { addLog(it) }
+                        }
+                        huaweiUpdateEntries = entries
+                        isStatusError = false
+                        statusMessage = "${picked.name}: ${entries.size} پارتیشن یافت شد ✅"
+                    } catch (e: Exception) {
+                        addLog("Huawei UPDATE.APP error: ${e.message}")
+                        huaweiUpdateEntries = emptyList()
+                        isStatusError = true
+                        statusMessage = e.message ?: "UPDATE.APP Parse Error"
+                    } finally {
+                        progressFraction = 0f
+                        progressLabel = ""
+                        isBusy = false
+                    }
+                }
+            }
+        }
+
+        val huaweiExtractCreateLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.CreateDocument("application/octet-stream")
+        ) { destUri ->
+            val srcUri = huaweiUpdateUri
+            val entry = pendingHuaweiExtractEntry
+            pendingHuaweiExtractEntry = null
+            if (destUri != null && srcUri != null && entry != null) {
+                scope.launch {
+                    isBusy = true
+                    progressFraction = 0.05f
+                    progressLabel = "استخراج ${entry.name}..."
+                    try {
+                        val written = withContext(Dispatchers.IO) {
+                            HuaweiHonorProtocol.extractEntryToUri(
+                                resolver = contentResolver,
+                                sourceUri = srcUri,
+                                entry = entry,
+                                destUri = destUri,
+                                onProgress = { done, total ->
+                                    val frac = if (total > 0L) done.toFloat() / total.toFloat() else 0.5f
+                                    runOnUiThread { progressFraction = frac.coerceIn(0.02f, 1f) }
+                                }
+                            )
+                        }
+                        progressFraction = 1f
+                        isStatusError = false
+                        statusMessage = "پارتیشن ${entry.name} (${formatBytes(written)}) استخراج شد ✅"
+                        addLog(statusMessage)
+                    } catch (e: Exception) {
+                        runCatching { contentResolver.delete(destUri, null, null) }
+                        addLog("استخراج پارتیشن هواوی ناموفق بود: ${e.message}")
+                        isStatusError = true
+                        statusMessage = e.message ?: "Extract Error"
+                    } finally {
+                        progressFraction = 0f
+                        isBusy = false
+                    }
+                }
+            }
+        }
+
         if (showSafBrowserDialog) {
             SafFlashBrowserDialog(
                 s = s,
@@ -1611,6 +1794,15 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     actions = {
+                        if (rootStatusState.isGranted) {
+                            OutlinedButton(
+                                onClick = { selectedTab = 2 },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(end = 4.dp)
+                            ) {
+                                Text("Root ⚡", fontSize = 10.sp, color = Color(0xFF34D399), fontWeight = FontWeight.Bold)
+                            }
+                        }
                         OutlinedButton(
                             onClick = {
                                 val next = if (currentLanguage == AppLanguage.FA) AppLanguage.EN else AppLanguage.FA
@@ -1640,31 +1832,37 @@ class MainActivity : ComponentActivity() {
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
                         icon = { Icon(Icons.Default.Usb, contentDescription = null) },
-                        label = { Text(s.navFlash, fontSize = 11.sp, maxLines = 1) }
+                        label = { Text(s.navFlash, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
                         icon = { Icon(Icons.Default.Build, contentDescription = null) },
-                        label = { Text(s.navAdb, fontSize = 11.sp, maxLines = 1) }
+                        label = { Text(s.navAdb, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Default.HelpOutline, contentDescription = null) },
-                        label = { Text(s.navGuide, fontSize = 11.sp, maxLines = 1) }
+                        icon = { Icon(Icons.Default.Security, contentDescription = null) },
+                        label = { Text(s.navRoot, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 3,
                         onClick = { selectedTab = 3 },
-                        icon = { Icon(Icons.Default.Terminal, contentDescription = null) },
-                        label = { Text(s.navLogs, fontSize = 11.sp, maxLines = 1) }
+                        icon = { Icon(Icons.Default.HelpOutline, contentDescription = null) },
+                        label = { Text(s.navGuide, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 4,
                         onClick = { selectedTab = 4 },
+                        icon = { Icon(Icons.Default.Terminal, contentDescription = null) },
+                        label = { Text(s.navLogs, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 5,
+                        onClick = { selectedTab = 5 },
                         icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                        label = { Text(s.navAbout, fontSize = 11.sp, maxLines = 1) }
+                        label = { Text(s.navAbout, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                     )
                 }
             }
@@ -2907,8 +3105,400 @@ class MainActivity : ComponentActivity() {
                         }
                     )
 
-                    2 -> GuideTab(s = s)
-                    3 -> LogsTab(
+                    2 -> {
+                        val targetProfile = remember(activeAdb?.banner, fastbootInfo, samAtInfo) {
+                            CustomRomRecoveryEngine.buildTargetProfile(
+                                adbBanner = activeAdb?.banner.orEmpty(),
+                                fastbootProduct = fastbootInfo?.product.orEmpty(),
+                                fastbootSlot = fastbootInfo?.currentSlot.orEmpty(),
+                                samModel = samAtInfo?.model.orEmpty()
+                            )
+                        }
+                        val targetLabel = when {
+                            activeAdb != null -> "ADB (${adbModeState.ifBlank { activeAdb?.adbMode.orEmpty() }})"
+                            activeFastboot != null -> "Fastboot (${fastbootInfo?.product?.ifBlank { "ready" } ?: "ready"})"
+                            activeDownloadMode != null -> "Download Mode (Loke)"
+                            else -> if (currentLanguage == AppLanguage.FA) "متصل نیست" else "Not Connected"
+                        }
+                        RootAndToolkitTab(
+                            isFa = currentLanguage == AppLanguage.FA,
+                            isBusy = isBusy,
+                            rootStatus = rootStatusState,
+                            onToggleRootOptIn = { toggleRootOptIn(it) },
+                            onProbeRootNow = { probeRootAccessAsync() },
+                            onResetHostUsbWithRoot = {
+                                scope.launch {
+                                    isBusy = true
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            RootEngine.resetHostUsbOtgWithRoot { addLog(it) }
+                                        }
+                                        refreshUsbDevices()
+                                        isStatusError = false
+                                        statusMessage = "دسترسی پورت USB OTG با روت بازنشانی شد ✅"
+                                    } catch (e: Exception) {
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Root USB Reset Error"
+                                    } finally {
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            onBackupHostPartitions = {
+                                scope.launch {
+                                    isBusy = true
+                                    progressFraction = 0.25f
+                                    progressLabel = "بکاپ روت Boot / Recovery..."
+                                    try {
+                                        val resMsg = withContext(Dispatchers.IO) {
+                                            RootEngine.backupHostPartitions(
+                                                partitions = listOf("boot", "init_boot", "recovery", "vendor_boot"),
+                                                activeSlot = rootStatusState.activeSlot,
+                                                onLog = { addLog(it) }
+                                            )
+                                        }
+                                        progressFraction = 1f
+                                        isStatusError = false
+                                        statusMessage = "بکاپ ذخیره شد: $resMsg"
+                                    } catch (e: Exception) {
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Root Backup Error"
+                                    } finally {
+                                        progressFraction = 0f
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            queueTargetMode = queueTargetMode,
+                            onQueueTargetModeChange = { queueTargetMode = it },
+                            queueItems = queueItems,
+                            onPickQueueFilesReplace = { queueMultiPickerReplace.launch(arrayOf("*/*")) },
+                            onPickQueueFilesAppend = { queueMultiPickerAppend.launch(arrayOf("*/*")) },
+                            onClearQueue = { queueItems.clear() },
+                            onToggleQueueItem = { id, checked ->
+                                val idx = queueItems.indexOfFirst { it.id == id }
+                                if (idx >= 0) queueItems[idx] = queueItems[idx].copy(enabled = checked)
+                            },
+                            onCycleQueueItemType = { id ->
+                                val idx = queueItems.indexOfFirst { it.id == id }
+                                if (idx >= 0) {
+                                    val allTypes = QueueItemType.values()
+                                    val next = allTypes[(queueItems[idx].type.ordinal + 1) % allTypes.size]
+                                    queueItems[idx] = queueItems[idx].copy(type = next)
+                                }
+                            },
+                            onMoveQueueItem = { id, delta ->
+                                val idx = queueItems.indexOfFirst { it.id == id }
+                                val targetIdx = idx + delta
+                                if (idx >= 0 && targetIdx in queueItems.indices) {
+                                    val item = queueItems.removeAt(idx)
+                                    queueItems.add(targetIdx, item)
+                                }
+                            },
+                            onRemoveQueueItem = { id -> queueItems.removeAll { it.id == id } },
+                            queueBackupBeforeFlash = queueBackupBeforeFlash,
+                            onQueueBackupBeforeFlashChange = { queueBackupBeforeFlash = it },
+                            queueWipeCacheAfterZips = queueWipeCacheAfterZips,
+                            onQueueWipeCacheChange = { queueWipeCacheAfterZips = it },
+                            queuePostReboot = queuePostReboot,
+                            onQueuePostRebootChange = { queuePostReboot = it },
+                            targetAdbReady = activeAdb != null,
+                            targetFastbootReady = activeFastboot != null,
+                            targetModeLabel = targetLabel,
+                            onExecuteQueueOnHostRoot = {
+                                scope.launch {
+                                    resetOperationCancellation()
+                                    isBusy = true
+                                    progressFraction = 0.02f
+                                    progressLabel = "اجرای صف Flashify..."
+                                    FlashForegroundService.update(
+                                        this@MainActivity,
+                                        "Root Flashify Queue",
+                                        s.notifFlashKeepConnected,
+                                        1
+                                    )
+                                    try {
+                                        val msg = withContext(Dispatchers.IO) {
+                                            RootEngine.executeHostMultiQueue(
+                                                context = this@MainActivity,
+                                                items = queueItems.toList(),
+                                                activeSlot = rootStatusState.activeSlot,
+                                                createAutoBackup = queueBackupBeforeFlash,
+                                                wipeCacheAfterZips = queueWipeCacheAfterZips,
+                                                postReboot = queuePostReboot,
+                                                onLog = { addLog(it) },
+                                                onProgress = { frac, lbl ->
+                                                    runOnUiThread {
+                                                        progressFraction = frac.coerceIn(0.01f, 1f)
+                                                        progressLabel = lbl
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        progressFraction = 1f
+                                        isStatusError = false
+                                        statusMessage = msg
+                                    } catch (e: Exception) {
+                                        addLog("Root Multi-Queue Error: ${e.message}")
+                                        progressFraction = 0f
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Root Queue Error"
+                                    } finally {
+                                        FlashForegroundService.stop(this@MainActivity)
+                                        resetOperationCancellation()
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            onExecuteQueueOnTargetOtg = {
+                                val adb = activeAdb
+                                val fb = activeFastboot
+                                val enabled = queueItems.filter { it.enabled }
+                                if (enabled.isEmpty()) return@RootAndToolkitTab
+                                scope.launch {
+                                    resetOperationCancellation()
+                                    isBusy = true
+                                    progressFraction = 0.02f
+                                    progressLabel = "ارسال صف روی گوشی دوم (OTG)..."
+                                    FlashForegroundService.update(
+                                        this@MainActivity,
+                                        "OTG Multi-Queue Flash",
+                                        s.notifFlashKeepConnected,
+                                        1
+                                    )
+                                    try {
+                                        val msg = withContext(Dispatchers.IO) {
+                                            val zipEntries = enabled.filter { it.type.isZipPackage }
+                                            val imgEntries = enabled.filter { !it.type.isZipPackage }
+                                            if (imgEntries.isNotEmpty() && fb != null) {
+                                                for ((i, img) in imgEntries.withIndex()) {
+                                                    if (operationCancelled) throw CancellationException(s.operationCancelledMsg)
+                                                    fb.flashUri(
+                                                        resolver = contentResolver,
+                                                        partition = img.type.defaultPartition,
+                                                        uri = img.uri,
+                                                        fileName = img.name,
+                                                        fileSize = img.size,
+                                                        onLog = { addLog(it) },
+                                                        onProgress = { sent, total ->
+                                                            val frac = ((i.toFloat() + (sent.toFloat() / maxOf(total, 1L))) / enabled.size.toFloat())
+                                                            runOnUiThread {
+                                                                progressFraction = frac.coerceIn(0.01f, 1f)
+                                                                progressLabel = "Fastboot ${img.type.defaultPartition}: ${img.name}"
+                                                            }
+                                                        },
+                                                        isCancelled = { operationCancelled }
+                                                    )
+                                                }
+                                            }
+                                            when {
+                                                zipEntries.isNotEmpty() && adb != null -> {
+                                                    val triples = zipEntries.map { Triple(it.uri, it.name, it.size) }
+                                                    adb.flashZipQueueInTarget(
+                                                        resolver = contentResolver,
+                                                        items = triples,
+                                                        wipeCacheAfter = queueWipeCacheAfterZips,
+                                                        rebootToSystemAfter = queuePostReboot == PostQueueRebootAction.SYSTEM,
+                                                        onLog = { addLog(it) },
+                                                        onProgress = { idx, cnt, sent, tot, fname ->
+                                                            val frac = (idx.toFloat() + (sent.toFloat() / maxOf(tot, 1L))) / maxOf(cnt, 1).toFloat()
+                                                            runOnUiThread {
+                                                                progressFraction = frac.coerceIn(0.01f, 1f)
+                                                                progressLabel = "[${idx + 1}/$cnt] $fname"
+                                                            }
+                                                        },
+                                                        isCancelled = { operationCancelled }
+                                                    )
+                                                }
+                                                imgEntries.isNotEmpty() && fb != null -> {
+                                                    if (queuePostReboot == PostQueueRebootAction.SYSTEM) {
+                                                        runCatching { fb.sendCommand("reboot") }
+                                                    } else if (queuePostReboot == PostQueueRebootAction.RECOVERY) {
+                                                        runCatching { fb.sendCommand("reboot-recovery") }
+                                                    }
+                                                    "${imgEntries.size} ایمیج در Fastboot گوشی دوم فلش شد ✅"
+                                                }
+                                                else -> throw IllegalStateException(
+                                                    "برای صف ZIP گوشی دوم را در ADB/TWRP (یا اندروید روت‌شده) و برای ایمیج .img در Fastboot متصل کنید."
+                                                )
+                                            }
+                                        }
+                                        progressFraction = 1f
+                                        isStatusError = false
+                                        statusMessage = msg
+                                    } catch (_: CancellationException) {
+                                        addLog(s.operationCancelledMsg)
+                                        progressFraction = 0f
+                                        statusMessage = s.operationCancelledMsg
+                                    } catch (e: Exception) {
+                                        addLog("Target Multi-Queue Error: ${e.message}")
+                                        progressFraction = 0f
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Target Queue Error"
+                                    } finally {
+                                        FlashForegroundService.stop(this@MainActivity)
+                                        resetOperationCancellation()
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            hostSpecProfile = hostSpecProfile,
+                            usbTargetSpecProfile = targetProfile,
+                            onlineCheckResult = onlineCheckResult,
+                            isCheckingOnlineAvail = isCheckingOnlineAvail,
+                            onCheckOnlineAvailability = { codename ->
+                                if (!isCheckingOnlineAvail) {
+                                    isCheckingOnlineAvail = true
+                                    scope.launch {
+                                        try {
+                                            val res = withContext(Dispatchers.IO) {
+                                                CustomRomRecoveryEngine.probeOnlineAvailability(codename)
+                                            }
+                                            onlineCheckResult = res
+                                            addLog("Online check [$codename]: TWRP=${res.twrpOfficial} · OFox=${res.orangeFoxOfficial} · Lineage=${res.lineageOfficial}")
+                                        } finally {
+                                            isCheckingOnlineAvail = false
+                                        }
+                                    }
+                                }
+                            },
+                            onOpenExternalUrl = { url -> openExternalUrl(url) },
+                            huaweiFbInfo = huaweiFbInfo,
+                            huaweiUpdateEntries = huaweiUpdateEntries,
+                            huaweiUpdateFileName = huaweiUpdateFileName,
+                            onReadHuaweiFastbootInfo = {
+                                val fb = activeFastboot ?: return@RootAndToolkitTab
+                                scope.launch {
+                                    isBusy = true
+                                    try {
+                                        val info = withContext(Dispatchers.IO) {
+                                            HuaweiHonorProtocol.readFastbootHuaweiInfo(fb) { addLog(it) }
+                                        }
+                                        huaweiFbInfo = info
+                                        isStatusError = false
+                                        statusMessage = "اطلاعات Huawei/Honor خوانده شد: ${info.model.ifBlank { "OK" }}"
+                                    } catch (e: Exception) {
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Huawei Fastboot Error"
+                                    } finally {
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            onSendHuaweiUnlockCode = { code, relock ->
+                                val fb = activeFastboot ?: return@RootAndToolkitTab
+                                scope.launch {
+                                    isBusy = true
+                                    try {
+                                        val res = withContext(Dispatchers.IO) {
+                                            HuaweiHonorProtocol.sendHuaweiUnlockCode(fb, code, relock) { addLog(it) }
+                                        }
+                                        isStatusError = false
+                                        statusMessage = res
+                                    } catch (e: Exception) {
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Huawei Unlock Error"
+                                    } finally {
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            onPickHuaweiUpdateApp = { huaweiUpdatePicker.launch(arrayOf("*/*")) },
+                            onExtractHuaweiEntry = { entry ->
+                                pendingHuaweiExtractEntry = entry
+                                huaweiExtractCreateLauncher.launch("${entry.fastbootPartitionHint}.img")
+                            },
+                            onSendHuaweiEntryToFastboot = { entry ->
+                                val fb = activeFastboot ?: return@RootAndToolkitTab
+                                val srcUri = huaweiUpdateUri ?: return@RootAndToolkitTab
+                                scope.launch {
+                                    resetOperationCancellation()
+                                    isBusy = true
+                                    progressFraction = 0.05f
+                                    progressLabel = "استخراج و فلش ${entry.fastbootPartitionHint}..."
+                                    FlashForegroundService.update(
+                                        this@MainActivity,
+                                        "Huawei Flash ${entry.fastbootPartitionHint}",
+                                        s.notifFlashKeepConnected,
+                                        1
+                                    )
+                                    try {
+                                        val tempImg = java.io.File(cacheDir, "hw_part_${entry.fastbootPartitionHint}.img")
+                                        withContext(Dispatchers.IO) {
+                                            try {
+                                                HuaweiHonorProtocol.extractEntryToUri(
+                                                    resolver = contentResolver,
+                                                    sourceUri = srcUri,
+                                                    entry = entry,
+                                                    destUri = Uri.fromFile(tempImg),
+                                                    onProgress = { d, t ->
+                                                        val f = if (t > 0L) (d.toFloat() / t.toFloat()) * 0.45f else 0.2f
+                                                        runOnUiThread { progressFraction = f.coerceIn(0.02f, 0.45f) }
+                                                    }
+                                                )
+                                                fb.flashUri(
+                                                    resolver = contentResolver,
+                                                    partition = entry.fastbootPartitionHint,
+                                                    uri = Uri.fromFile(tempImg),
+                                                    fileName = tempImg.name,
+                                                    fileSize = tempImg.length(),
+                                                    onLog = { addLog(it) },
+                                                    onProgress = { sent, tot ->
+                                                        val f = 0.45f + (sent.toFloat() / maxOf(tot, 1L)) * 0.55f
+                                                        runOnUiThread { progressFraction = f.coerceIn(0.45f, 1f) }
+                                                    },
+                                                    isCancelled = { operationCancelled }
+                                                )
+                                            } finally {
+                                                runCatching { tempImg.delete() }
+                                            }
+                                        }
+                                        progressFraction = 1f
+                                        isStatusError = false
+                                        statusMessage = "پارتیشن ${entry.fastbootPartitionHint} هواوی فلش شد ✅"
+                                    } catch (e: Exception) {
+                                        addLog("Huawei Fastboot Flash Error: ${e.message}")
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Huawei Flash Error"
+                                    } finally {
+                                        FlashForegroundService.stop(this@MainActivity)
+                                        resetOperationCancellation()
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            onHuaweiAdbShortcut = { mode ->
+                                val adb = activeAdb ?: return@RootAndToolkitTab
+                                scope.launch {
+                                    isBusy = true
+                                    try {
+                                        withContext(Dispatchers.IO) { adb.reboot(mode) }
+                                        isStatusError = false
+                                        statusMessage = "دستور انتقال هواوی به $mode ارسال شد ✅"
+                                    } catch (e: Exception) {
+                                        isStatusError = true
+                                        statusMessage = e.message ?: "Huawei ADB Error"
+                                    } finally {
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                            onBridgeAction = { act ->
+                                when (act) {
+                                    InAppBridgeAction.OPEN_DOWNLOAD_MODE -> selectedTab = 0
+                                    InAppBridgeAction.OPEN_ADB_FASTBOOT,
+                                    InAppBridgeAction.OPEN_SAM_CSC -> selectedTab = 1
+                                    InAppBridgeAction.OPEN_HUAWEI_MODULE,
+                                    InAppBridgeAction.OPEN_ROOT_QUEUE,
+                                    InAppBridgeAction.OPEN_RECOVERY_ROM_FINDER -> selectedTab = 2
+                                }
+                            },
+                            formatBytes = ::formatBytes
+                        )
+                    }
+
+                    3 -> GuideTab(s = s)
+                    4 -> LogsTab(
                         s = s,
                         onOpenBugReport = { showBugReportDialog = true }
                     )
@@ -2916,6 +3506,9 @@ class MainActivity : ComponentActivity() {
                         s = s,
                         selectedLanguage = currentLanguage,
                         onSelectLanguage = { setAppLanguage(it, markInitialChosen = true) },
+                        rootStatus = rootStatusState,
+                        onToggleRootOptIn = { toggleRootOptIn(it) },
+                        onProbeRootNow = { probeRootAccessAsync() },
                         autoCheckUpdates = autoCheckUpdates,
                         onAutoCheckUpdatesChange = { persistAutoCheckUpdates(it) },
                         isCheckingUpdate = isCheckingUpdate,
@@ -6022,6 +6615,9 @@ class MainActivity : ComponentActivity() {
         s: UiStrings,
         selectedLanguage: AppLanguage,
         onSelectLanguage: (AppLanguage) -> Unit,
+        rootStatus: RootStatusInfo,
+        onToggleRootOptIn: (Boolean) -> Unit,
+        onProbeRootNow: () -> Unit,
         autoCheckUpdates: Boolean,
         onAutoCheckUpdatesChange: (Boolean) -> Unit,
         isCheckingUpdate: Boolean,
@@ -6104,6 +6700,88 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text("English (EN)", fontSize = 13.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // App-Wide Opt-In Root Access Card (NEVER runs su automatically on startup)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        if (rootStatus.isGranted) Color(0xFF10B981).copy(alpha = 0.55f) else Color(0xFF334155),
+                        RoundedCornerShape(16.dp)
+                    )
+            ) {
+                val isFa = selectedLanguage == AppLanguage.FA
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Security,
+                                contentDescription = null,
+                                tint = if (rootStatus.isGranted) Color(0xFF34D399) else Color(0xFFFBBF24),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = if (isFa) "دسترسی اختیاری روت (App-Wide Root)" else "Optional Root Access (App-Wide)",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = if (isFa) {
+                                        "در شروع برنامه هیچ درخواستی ارسال نمی‌شود؛ فقط با فعال‌سازی این کلید su بررسی می‌شود."
+                                    } else {
+                                        "Never prompted at startup; su is invoked only when you enable this switch."
+                                    },
+                                    fontSize = 10.sp,
+                                    color = Color(0xFF94A3B8),
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(checked = rootStatus.optInEnabled, onCheckedChange = onToggleRootOptIn)
+                    }
+                    if (rootStatus.optInEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = when {
+                                    rootStatus.isGranted -> "✅ ${rootStatus.suManager} (${rootStatus.suVersion.ifBlank { "root" }})"
+                                    rootStatus.checked -> "⚠️ ${rootStatus.errorDetail.ifBlank { if (isFa) "مجوز روت رد شد" else "Root denied" }}"
+                                    else -> if (isFa) "آماده بررسی مجوز su..." else "Ready to verify su..."
+                                },
+                                fontSize = 11.sp,
+                                color = if (rootStatus.isGranted) Color(0xFF34D399) else Color(0xFFFCA5A5),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = onProbeRootNow,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(if (isFa) "بررسی su" else "Verify su", fontSize = 11.sp)
                             }
                         }
                     }

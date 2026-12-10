@@ -16,6 +16,7 @@ interface UiStrings {
     // Bottom nav
     val navFlash: String
     val navAdb: String
+    val navRoot: String
     val navGuide: String
     val navLogs: String
     val navAbout: String
@@ -295,6 +296,7 @@ object AppStrings {
         override val appSubtitle = "Mobile USB Firmware Flasher · ADB · Fastboot"
         override val navFlash = "فلش"
         override val navAdb = "ADB"
+        override val navRoot = "روت"
         override val navGuide = "راهنما"
         override val navLogs = "گزارش"
         override val navAbout = "تنظیمات"
@@ -619,7 +621,7 @@ object AppStrings {
         override val contactEmailLabel = "ایمیل پشتیبانی و توسعه‌دهنده:"
         override val contactEmailCopied = "ایمیل در حافظه کپی شد"
         override val complianceCardTitle = "استانداردهای امنیتی و انطباق با گوگل پلی و F-Droid"
-        override val complianceBody = "• استفاده انحصاری از Android USB Host API رسمی (بدون نیاز به Root و بدون تغییر در سیستم‌عامل گوشی مبدا).\n" +
+        override val complianceBody = "• استفاده انحصاری از Android USB Host API رسمی برای فلش OTG موبایل به موبایل (بدون نیاز اجباری به Root) + ماژول کاملاً اختیاری Root در صورت فعال‌سازی دستی توسط کاربر.\n" +
             "• مجوز INTERNET فقط برای اتصال محلی Wi-Fi TCP پورت 13579 و بررسی اختیاری/غیرمزاحم نسخه جدید در گیت‌هاب استفاده می‌شود — بدون هیچ ردیاب یا تبلیغات.\n" +
             "• ارسال لاگ و گزارش باگ کاملاً ارادی و با کلیک کاربر (از طریق ایمیل یا کپی متن) انجام می‌شود و هیچ اطلاعاتی خودکار ارسال نمی‌گردد.\n" +
             "• انتخاب فایل‌ها از طریق Storage Access Framework (SAF) — بدون درخواست مجوز حساس MANAGE_EXTERNAL_STORAGE.\n" +
@@ -638,6 +640,7 @@ object AppStrings {
         override val appSubtitle = "Mobile USB Firmware Flasher · ADB · Fastboot"
         override val navFlash = "Flash"
         override val navAdb = "ADB"
+        override val navRoot = "Root"
         override val navGuide = "Guide"
         override val navLogs = "Logs"
         override val navAbout = "Settings"
@@ -961,7 +964,7 @@ object AppStrings {
         override val contactEmailLabel = "Developer & Support Email:"
         override val contactEmailCopied = "Email copied to clipboard"
         override val complianceCardTitle = "Security, Google Play & F-Droid Compliance"
-        override val complianceBody = "• Uses official Android USB Host API (UsbManager) exclusively — no Root required and zero host OS changes.\n" +
+        override val complianceBody = "• Uses official Android USB Host API (UsbManager) for mobile-to-mobile OTG flashing with zero mandatory Root requirement — optional Root tools run strictly when user opts in.\n" +
             "• INTERNET permission is used only for local Wi-Fi TCP 13579 Wireless Download Mode and optional, non-intrusive GitHub Releases checks — zero ads, zero trackers.\n" +
             "• Bug reports and logs are 100% user-initiated via Email or clipboard — nothing is ever uploaded silently.\n" +
             "• Uses Storage Access Framework (SAF / ACTION_OPEN_DOCUMENT) — no MANAGE_EXTERNAL_STORAGE permission.\n" +

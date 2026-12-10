@@ -1231,6 +1231,173 @@ class AdbProtocol(
     }
 
     /**
+     * Multi-ZIP flasher for the connected OTG Target Phone!
+     * - If Target is in Custom Recovery: pushes all queued ZIPs in order and executes them
+     *   sequentially (`twrp install` for TWRP/OrangeFox, or `openrecoveryscript` / CWM `extendedcommand`).
+     * - If Target is in normal booted Android (`device` mode): checks if Target has Root (`su`),
+     *   pushes all ZIPs via ADB Sync, stages `/cache/recovery/openrecoveryscript` via `su`,
+     *   and reboots Target into Recovery to flash all ZIPs automatically.
+     */
+    fun flashZipQueueInTarget(
+        resolver: ContentResolver,
+        items: List<Triple<Uri, String, Long>>,
+        wipeCacheAfter: Boolean,
+        rebootToSystemAfter: Boolean,
+        onLog: (String) -> Unit,
+        onProgress: (index: Int, totalCount: Int, sent: Long, totalBytes: Long, fileName: String) -> Unit,
+        isCancelled: () -> Boolean = { false }
+    ): String {
+        if (items.isEmpty()) throw IllegalStateException("صف فایل‌های ZIP خالی است.")
+        if (adbMode == "sideload") {
+            throw IllegalStateException("در حالت ADB Sideload امکان اجرای صف چندفایله خودکار نیست؛ از ریکاوری معمولی یا دکمه Sideload تکی استفاده کنید.")
+        }
+
+        // Validate every ZIP/APK package header before pushing anything
+        for ((idx, item) in items.withIndex()) {
+            if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+            onLog("بررسی بسته #${idx + 1}: ${item.second}...")
+            validateRecoveryFlashablePackage(resolver, item.first, item.second, onLog)
+        }
+
+        if (adbMode != "recovery") {
+            // Normal Android Target -> requires su root on target to stage OpenRecoveryScript + reboot recovery
+            val suOk = shell("if [ \"\$(id -u 2>/dev/null || echo 2000)\" = \"0\" ] || su -c 'id -u' 2>/dev/null | grep -qx '0'; then echo OK; else echo NO; fi", 10000).trim()
+            if (!suOk.contains("OK")) {
+                throw IllegalStateException(
+                    "گوشی مقصد در حالت اندروید عادی است و دسترسی روت (su) ندارد.\n" +
+                        "• یا گوشی مقصد را وارد ریکاوری کاستوم (TWRP / OrangeFox) کنید (از تب ADB دکمه Recovery)، یا در گوشی مقصد روت Magisk/KernelSU فعال باشد."
+                )
+            }
+
+            val remoteDir = "/sdcard/OTG_Flash_Queue"
+            shell("mkdir -p '$remoteDir' >/dev/null 2>&1 || true", 5000)
+            val orsLines = mutableListOf<String>()
+
+            for ((idx, item) in items.withIndex()) {
+                if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+                val effSize = resolveExactStreamSize(resolver, item.first, item.third)
+                val safeName = "%02d_%s".format(Locale.US, idx + 1, item.second.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                val remotePath = "$remoteDir/$safeName"
+                onLog("ارسال بسته #${idx + 1}/${items.size} به گوشی دوم: $remotePath...")
+                pushUri(
+                    resolver = resolver,
+                    uri = item.first,
+                    remotePath = remotePath,
+                    totalBytes = effSize,
+                    onLog = onLog,
+                    onProgress = { s, t -> onProgress(idx, items.size, s, t, item.second) },
+                    isCancelled = isCancelled
+                )
+                orsLines.add("install $remotePath")
+            }
+
+            if (wipeCacheAfter) {
+                orsLines.add("wipe cache")
+                orsLines.add("wipe dalvik")
+            }
+
+            val orsPayload = orsLines.joinToString("\n")
+            val stageTmp = "/data/local/tmp/.otg_ors"
+            shell(
+                "cat <<'EOF' > $stageTmp\n$orsPayload\nEOF\n" +
+                    "if [ \"\$(id -u)\" = \"0\" ]; then " +
+                    "mkdir -p /cache/recovery && cp -f $stageTmp /cache/recovery/openrecoveryscript && chmod 644 /cache/recovery/openrecoveryscript && sync; " +
+                    "else su -c 'mkdir -p /cache/recovery && cp -f $stageTmp /cache/recovery/openrecoveryscript && chmod 644 /cache/recovery/openrecoveryscript && sync'; fi && rm -f $stageTmp",
+                timeoutMs = 15000
+            )
+            onLog("صف چندگانه OpenRecoveryScript (${items.size} فایل ZIP) با روت روی گوشی دوم ثبت شد؛ انتقال به ریکاوری...")
+            runCatching { reboot("recovery") }
+            return "${items.size} فایل ZIP برای فلش خودکار در ریکاوری گوشی دوم صف‌بندی و ریبوت شد ✅"
+        }
+
+        // Target is already in Custom Recovery
+        val env = detectRecoveryEnvironment(onLog)
+        val queueBase = when {
+            env.sdWritable -> "${env.sdPath}/OTG_Flash_Queue"
+            env.cacheWritable -> "/cache/OTG_Flash_Queue"
+            else -> "/tmp/OTG_Flash_Queue"
+        }
+        shell("mkdir -p '$queueBase' >/dev/null 2>&1 || true", 5000)
+
+        val remotePaths = mutableListOf<String>()
+        for ((idx, item) in items.withIndex()) {
+            if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
+            val effSize = resolveExactStreamSize(resolver, item.first, item.third)
+            val safeName = "%02d_%s".format(Locale.US, idx + 1, item.second.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+            val remotePath = "$queueBase/$safeName"
+            onLog("ارسال بسته #${idx + 1}/${items.size} به ریکاوری مقصد: $remotePath...")
+            pushUri(
+                resolver = resolver,
+                uri = item.first,
+                remotePath = remotePath,
+                totalBytes = effSize,
+                onLog = onLog,
+                onProgress = { s, t -> onProgress(idx, items.size, s, t, item.second) },
+                isCancelled = isCancelled
+            )
+            remotePaths.add(remotePath)
+        }
+
+        if (env.hasTwrpCli) {
+            for ((idx, path) in remotePaths.withIndex()) {
+                if (isCancelled()) throw CancellationException("عملیات پیش از اجرای کامل صف لغو شد.")
+                onLog("نصب #${idx + 1}/${remotePaths.size} در ${env.flavor}: ${env.twrpBin} install $path")
+                val rawOut = shell("${env.twrpBin} install \"$path\" 2>&1; echo \"__EC=${'$'}?\"", timeoutMs = 600000)
+                val ecLine = rawOut.lineSequence().lastOrNull { it.startsWith("__EC=") }
+                val exitCode = ecLine?.substringAfter("__EC=")?.trim()?.toIntOrNull() ?: 0
+                val cleanOut = rawOut.lineSequence().filterNot { it.startsWith("__EC=") }.joinToString("\n").trim()
+                onLog(cleanOut.ifBlank { "پایان نصب بسته #${idx + 1} (EC=$exitCode)." })
+                if (exitCode != 0 ||
+                    cleanOut.contains("Error installing zip file", ignoreCase = true) ||
+                    cleanOut.contains("Updater process ended with ERROR", ignoreCase = true) ||
+                    cleanOut.contains("Zip signature verification failed", ignoreCase = true)
+                ) {
+                    throw IllegalStateException(
+                        cleanOut.ifBlank { "نصب بسته #${idx + 1} در ${env.flavor} با خطا متوقف شد (EC=$exitCode)." }
+                    )
+                }
+            }
+            if (wipeCacheAfter) {
+                runCatching { shell("${env.twrpBin} wipe cache 2>&1 && ${env.twrpBin} wipe dalvik 2>&1", timeoutMs = 45000) }
+            }
+            if (queueBase.startsWith("/tmp/")) {
+                runCatching { shell("rm -rf '$queueBase'", timeoutMs = 5000) }
+            }
+            if (rebootToSystemAfter) {
+                onLog("ریبوت سیستم گوشی مقصد پس از پایان صف...")
+                runCatching { reboot("") }
+            }
+            return "${remotePaths.size} فایل با موفقیت پشت‌سرهم در ${env.flavor} فلش شدند ✅"
+        }
+
+        // Non-TWRP script recovery fallback (CWM / ORS / AOSP)
+        if (!env.cacheWritable || queueBase.startsWith("/tmp/")) {
+            throw IllegalStateException("حافظه دائمی /cache یا /sdcard برای صف اسکریپت در ${env.flavor} قابل نوشتن نیست.")
+        }
+        val scriptPaths = remotePaths.map { p ->
+            if (p.startsWith("/data/media/0/")) "/sdcard/" + p.removePrefix("/data/media/0/") else p
+        }
+        when {
+            env.supportsExtendedCmd -> {
+                val cmdText = scriptPaths.joinToString("\n") { "install_zip(\"$it\");" }
+                shell("cat <<'EOF' > /cache/recovery/extendedcommand && sync\n$cmdText\nEOF", timeoutMs = 8000)
+            }
+            env.supportsOrs -> {
+                val orsText = scriptPaths.joinToString("\n") { "install $it" } +
+                    (if (wipeCacheAfter) "\nwipe cache\nwipe dalvik" else "")
+                shell("cat <<'EOF' > /cache/recovery/openrecoveryscript && sync\n$orsText\nEOF", timeoutMs = 8000)
+            }
+            else -> {
+                val cmdText = scriptPaths.joinToString("\n") { "--update_package=$it" }
+                shell("cat <<'EOF' > /cache/recovery/command && sync\n$cmdText\nEOF", timeoutMs = 8000)
+            }
+        }
+        onLog("صف اسکریپت ${remotePaths.size} فایل ثبت شد — ریبوت به ریکاوری برای اجرای خودکار...")
+        runCatching { reboot("recovery") }
+        return "${remotePaths.size} فایل ZIP در صف ریکاوری ${env.flavor} ثبت و اجرا شد ✅"
+    }
+
+    /**
      * Wipes /cache and Dalvik/ART cache across all custom recoveries:
      * - TWRP-family: runs `twrp wipe cache && twrp wipe dalvik`
      * - CWM / PhilZ / Carliv / AOSP / LineageOS: cleans mounted /cache (keeping /cache/recovery) & /data/dalvik-cache directly,
@@ -1884,12 +2051,12 @@ class AdbProtocol(
               fi
             }
             SLOT=${'$'}(getprop ro.boot.slot_suffix 2>/dev/null || true)
-            PART=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/recovery${'$'}SLOT /dev/block/bootdevice/by-name/recovery /dev/block/bootdevice/by-name/RECOVERY${'$'}SLOT /dev/block/bootdevice/by-name/RECOVERY /dev/block/by-name/recovery${'$'}SLOT /dev/block/by-name/recovery /dev/block/by-name/RECOVERY${'$'}SLOT /dev/block/by-name/RECOVERY /dev/block/platform/*/by-name/recovery${'$'}SLOT /dev/block/platform/*/by-name/recovery /dev/block/platform/*/by-name/RECOVERY${'$'}SLOT /dev/block/platform/*/by-name/RECOVERY /dev/block/platform/*/*/by-name/recovery${'$'}SLOT /dev/block/platform/*/*/by-name/recovery /dev/block/platform/*/*/by-name/RECOVERY${'$'}SLOT /dev/block/platform/*/*/by-name/RECOVERY; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+            PART=${'$'}(run_cmd 'for p in /dev/block/bootdevice/by-name/recovery'"${'$'}SLOT"' /dev/block/bootdevice/by-name/recovery /dev/block/bootdevice/by-name/RECOVERY'"${'$'}SLOT"' /dev/block/bootdevice/by-name/RECOVERY /dev/block/by-name/recovery'"${'$'}SLOT"' /dev/block/by-name/recovery /dev/block/by-name/RECOVERY'"${'$'}SLOT"' /dev/block/by-name/RECOVERY /dev/block/platform/*/by-name/recovery'"${'$'}SLOT"' /dev/block/platform/*/by-name/recovery /dev/block/platform/*/by-name/RECOVERY'"${'$'}SLOT"' /dev/block/platform/*/by-name/RECOVERY /dev/block/platform/*/*/by-name/recovery'"${'$'}SLOT"' /dev/block/platform/*/*/by-name/recovery /dev/block/platform/*/*/by-name/RECOVERY'"${'$'}SLOT"' /dev/block/platform/*/*/by-name/RECOVERY; do if [ -e "'"${'$'}p"'" ]; then echo "'"${'$'}p"'"; break; fi; done' 2>/dev/null)
             if [ -z "${'$'}PART" ]; then
-              PART=${'$'}(run_cmd "for f in /etc/twrp.fstab /etc/recovery.fstab /vendor/etc/recovery.fstab; do if [ -r \"\${'$'}f\" ]; then hit=\${'$'}(grep -E '(^|[[:space:]])/recovery([[:space:]]|${'$'})' \"\${'$'}f\" 2>/dev/null | tr ' \t' '\n' | grep '^/dev/block/' | head -n 1); if [ -n \"\${'$'}hit\" ] && [ -e \"\${'$'}hit\" ]; then echo \"\${'$'}hit\"; break; fi; fi; done" 2>/dev/null)
+              PART=${'$'}(run_cmd 'for f in /etc/twrp.fstab /etc/recovery.fstab /vendor/etc/recovery.fstab; do if [ -r "'"${'$'}f"'" ]; then hit='"${'$'}(grep -E "'"(^|[[:space:]])/recovery([[:space:]]|${'$'})"'" "'"${'$'}f"'" 2>/dev/null | tr " \t" "\n" | grep "^/dev/block/" | head -n 1)"'; if [ -n "'"${'$'}hit"'" ] && [ -e "'"${'$'}hit"'" ]; then echo "'"${'$'}hit"'"; break; fi; fi; done' 2>/dev/null)
             fi
             if [ -z "${'$'}PART" ]; then
-              VBOOT=${'$'}(run_cmd "for p in /dev/block/bootdevice/by-name/vendor_boot${'$'}SLOT /dev/block/by-name/vendor_boot${'$'}SLOT /dev/block/platform/*/*/by-name/vendor_boot${'$'}SLOT; do if [ -e \"\${'$'}p\" ]; then echo \"\${'$'}p\"; break; fi; done" 2>/dev/null)
+              VBOOT=${'$'}(run_cmd 'for p in /dev/block/bootdevice/by-name/vendor_boot'"${'$'}SLOT"' /dev/block/by-name/vendor_boot'"${'$'}SLOT"' /dev/block/platform/*/*/by-name/vendor_boot'"${'$'}SLOT"'; do if [ -e "'"${'$'}p"'" ]; then echo "'"${'$'}p"'"; break; fi; done' 2>/dev/null)
               echo "NO_REC|${'$'}VBOOT"
               exit 0
             fi
