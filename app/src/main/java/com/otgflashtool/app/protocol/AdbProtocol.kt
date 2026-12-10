@@ -17,6 +17,7 @@ import java.security.interfaces.RSAPrivateKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
+import java.util.Locale
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipInputStream
 import kotlin.math.min
@@ -1276,14 +1277,18 @@ class AdbProtocol(
             for ((idx, item) in items.withIndex()) {
                 if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
                 val effSize = resolveExactStreamSize(resolver, item.first, item.third)
-                val safeName = "%02d_%s".format(Locale.US, idx + 1, item.second.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                val safeName = "%02d_%s".format(
+                    Locale.US,
+                    idx + 1,
+                    item.second.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "pkg.zip" }
+                )
                 val remotePath = "$remoteDir/$safeName"
                 onLog("ارسال بسته #${idx + 1}/${items.size} به گوشی دوم: $remotePath...")
                 pushUri(
                     resolver = resolver,
                     uri = item.first,
                     remotePath = remotePath,
-                    totalBytes = effSize,
+                    fileSize = effSize,
                     onLog = onLog,
                     onProgress = { s, t -> onProgress(idx, items.size, s, t, item.second) },
                     isCancelled = isCancelled
@@ -1323,14 +1328,18 @@ class AdbProtocol(
         for ((idx, item) in items.withIndex()) {
             if (isCancelled()) throw CancellationException("عملیات توسط کاربر لغو شد.")
             val effSize = resolveExactStreamSize(resolver, item.first, item.third)
-            val safeName = "%02d_%s".format(Locale.US, idx + 1, item.second.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+            val safeName = "%02d_%s".format(
+                Locale.US,
+                idx + 1,
+                item.second.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "pkg.zip" }
+            )
             val remotePath = "$queueBase/$safeName"
             onLog("ارسال بسته #${idx + 1}/${items.size} به ریکاوری مقصد: $remotePath...")
             pushUri(
                 resolver = resolver,
                 uri = item.first,
                 remotePath = remotePath,
-                totalBytes = effSize,
+                fileSize = effSize,
                 onLog = onLog,
                 onProgress = { s, t -> onProgress(idx, items.size, s, t, item.second) },
                 isCancelled = isCancelled
