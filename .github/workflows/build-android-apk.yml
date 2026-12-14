@@ -26,10 +26,10 @@ jobs:
       - name: Detect Android Gradle project
         id: detect_dir
         run: |
-          if [ -f "settings.gradle.kts" ]; then
-            echo "dir=." >> "$GITHUB_OUTPUT"
-          elif [ -f "android-native/settings.gradle.kts" ]; then
+          if [ -f "android-native/settings.gradle.kts" ]; then
             echo "dir=android-native" >> "$GITHUB_OUTPUT"
+          elif [ -f "settings.gradle.kts" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
           else
             ZIP_FILE=$(ls -1 *OTGFlashTool*.zip *.zip 2>/dev/null | head -n 1 || true)
             if [ -n "$ZIP_FILE" ]; then
@@ -85,11 +85,27 @@ jobs:
           RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleRelease --stacktrace
+        run: |
+          set -o pipefail
+          LOG="${{ runner.temp }}/gradle-release.log"
+          if ! gradle assembleRelease --stacktrace --console=plain 2>&1 | tee "$LOG"; then
+            grep -E '^e: ' "$LOG" | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
 
       - name: Build Debug APK
         working-directory: ${{ steps.detect_dir.outputs.dir }}
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          LOG="${{ runner.temp }}/gradle-debug.log"
+          if ! gradle assembleDebug --stacktrace --console=plain 2>&1 | tee "$LOG"; then
+            grep -E '^e: ' "$LOG" | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
 
       - name: Prepare APK artifacts
         id: artifacts
@@ -97,7 +113,9 @@ jobs:
         run: |
           mkdir -p out
           VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/[^0-9]//g')
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           if [ "${{ steps.signing.outputs.signed }}" = "true" ] && [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
             cp app/build/outputs/apk/release/app-release.apk "out/OTGFlashTool-v${VERSION}.apk"
             cp app/build/outputs/apk/release/app-release.apk "out/OTGFlashTool.apk"
@@ -132,6 +150,44 @@ jobs:
           path: ${{ steps.detect_dir.outputs.dir }}/out/*.apk
           retention-days: 90
 
+      - name: Build GitHub Release Notes from Changelogs
+        id: release_notes
+        run: |
+          DIR="${{ steps.detect_dir.outputs.dir }}"
+          VERSION="${{ steps.artifacts.outputs.version }}"
+          VCODE="${{ steps.artifacts.outputs.version_code }}"
+          NOTES_FILE="${{ runner.temp }}/release-notes.md"
+          FA_LOG="${DIR}/fastlane/metadata/android/fa-IR/changelogs/${VCODE}.txt"
+          EN_LOG="${DIR}/fastlane/metadata/android/en-US/changelogs/${VCODE}.txt"
+
+          {
+            echo "# OTG FlashTool v${VERSION} (Build ${VCODE})"
+            echo ""
+            if [ -f "$FA_LOG" ]; then
+              echo "## تغییرات آپدیت (فارسی)"
+              cat "$FA_LOG"
+              echo ""
+            fi
+            if [ -f "$EN_LOG" ]; then
+              echo "## What's New (English)"
+              cat "$EN_LOG"
+              echo ""
+            fi
+            if [ ! -f "$FA_LOG" ] && [ ! -f "$EN_LOG" ]; then
+              echo "## Recent Changes"
+              git log -n 10 --pretty=format:"- %s" || true
+              echo ""
+              echo ""
+            fi
+            echo "---"
+            if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+              echo "- Build Type: Signed Release APK"
+            else
+              echo "- Build Type: Debug APK (ready to install) + Unsigned Release APK verified"
+            fi
+            echo "- Bilingual UI (14 Languages) · 100% FOSS & Offline"
+          } > "$NOTES_FILE"
+
       - name: Publish versioned GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -139,19 +195,15 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           APK_PATH="${{ steps.detect_dir.outputs.dir }}/${{ steps.artifacts.outputs.release_apk }}"
+          NOTES_FILE="${{ runner.temp }}/release-notes.md"
           TITLE="OTG FlashTool ${TAG}"
-          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            NOTES="Signed Release APK for OTG FlashTool ${TAG} (Download Mode v2/v3, ADB & Fastboot · Bilingual EN/FA · 100% FOSS & offline)."
-          else
-            NOTES="OTG FlashTool ${TAG} (add KEYSTORE_BASE64/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD secrets to publish signed Release APKs for IzzyOnDroid)."
-          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" "$APK_PATH" \
               --title "$TITLE" \
-              --notes "$NOTES"
+              --notes-file "$NOTES_FILE"
           fi
 
       - name: Update latest-apk Rolling Release (on main push)
@@ -161,14 +213,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest-apk"
+          VERSION="${{ steps.artifacts.outputs.version }}"
           APK_PATH="${{ steps.detect_dir.outputs.dir }}/out/OTGFlashTool.apk"
-          TITLE="OTG FlashTool — Native Android APK"
-          NOTES="Native Android mobile-to-mobile USB OTG firmware flasher (Download Mode v2/v3, ADB & Fastboot · Bilingual EN/FA · 100% FOSS & F-Droid ready)."
+          NOTES_FILE="${{ runner.temp }}/release-notes.md"
+          TITLE="OTG FlashTool v${VERSION} — Native Android APK"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" "$APK_PATH" \
               --title "$TITLE" \
-              --notes "$NOTES"
+              --notes-file "$NOTES_FILE"
           fi
