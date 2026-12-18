@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -42,6 +43,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,21 +55,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.otgflashtool.app.tools.FileChecksumReport
-import com.otgflashtool.app.tools.MultiAppToolboxEngine
 import com.otgflashtool.app.tools.ParsedPackageReport
 import com.otgflashtool.app.tools.UnisocPacEntry
 
 @Composable
-fun OtgMonitorAndParsersSection(
+fun OtgLiveMonitorAndEcosystemSection(
     isFa: Boolean,
     isBusy: Boolean,
     targetAdbReady: Boolean,
@@ -85,18 +88,8 @@ fun OtgMonitorAndParsersSection(
     onLogcatFilterChange: (String) -> Unit,
     onRefreshLogcat: () -> Unit,
     onClearLogcat: () -> Unit,
-    onExportLogcat: () -> Unit,
-    // 3) .ftf / .pac / AnyKernel3 Parser + Hash Checker + USB Descriptor Inspector
-    parsedPackageReport: ParsedPackageReport?,
-    onPickFirmwareOrKernelPackage: () -> Unit,
-    onExtractPacEntry: (UnisocPacEntry) -> Unit,
-    checksumReport: FileChecksumReport?,
-    onPickFileForChecksum: () -> Unit,
-    usbDescriptorReport: String,
-    onInspectAttachedUsbDescriptors: () -> Unit,
-    formatBytes: (Long) -> String
+    onExportLogcat: () -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
     var tapXInput by remember { mutableStateOf("540") }
     var tapYInput by remember { mutableStateOf("1200") }
 
@@ -109,8 +102,6 @@ fun OtgMonitorAndParsersSection(
             null
         }
     }
-
-    val ecosystemList = remember(isFa) { MultiAppToolboxEngine.ecosystemCatalog(isFa) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // Card 1: Live Target Screen Mirror & Broken-Touch Remote Input
@@ -138,7 +129,7 @@ fun OtgMonitorAndParsersSection(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (isFa) {
-                                "نمایشگر زنده صفحه گوشی دوم + کنترل گوشی تاچ‌شکسته (Bugjaeger)"
+                                "نمایشگر زنده صفحه گوشی دوم + کنترل گوشی تاچ‌شکسته"
                             } else {
                                 "Live Target Screen Mirror & Broken-Touch Control"
                             },
@@ -219,20 +210,22 @@ fun OtgMonitorAndParsersSection(
                 }
 
                 if (targetTelemetryText.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF020617), RoundedCornerShape(8.dp))
-                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
-                            .padding(8.dp)
-                    ) {
-                        Text(
-                            text = targetTelemetryText,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            color = Color(0xFF7DD3FC),
-                            lineHeight = 14.sp
-                        )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF020617), RoundedCornerShape(8.dp))
+                                .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = targetTelemetryText,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = Color(0xFF7DD3FC),
+                                lineHeight = 14.sp
+                            )
+                        }
                     }
                 }
 
@@ -353,7 +346,7 @@ fun OtgMonitorAndParsersSection(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isFa) "مانیتور زنده Logcat با فیلتر سطح و تگ (aShell You)" else "Live Logcat Viewer & Filter",
+                            text = if (isFa) "مانیتور زنده Logcat با فیلتر سطح و تگ" else "Live Logcat Viewer & Filter",
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
                             color = Color.White
@@ -447,180 +440,200 @@ fun OtgMonitorAndParsersSection(
                 }
 
                 if (logcatText.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 120.dp, max = 260.dp)
-                            .background(Color(0xFF020617), RoundedCornerShape(8.dp))
-                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
-                            .padding(8.dp)
-                    ) {
-                        Text(
-                            text = logcatText,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.5.sp,
-                            color = Color(0xFFA7F3D0),
-                            lineHeight = 13.sp
-                        )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 120.dp, max = 260.dp)
+                                .background(Color(0xFF020617), RoundedCornerShape(8.dp))
+                                .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                                .verticalScroll(rememberScrollState())
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = logcatText,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.5.sp,
+                                color = Color(0xFFA7F3D0),
+                                lineHeight = 13.sp
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+}
 
-        // Card 3: .ftf / .pac / AnyKernel3 Parser + Hash Checker + USB Descriptor Inspector
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+@Composable
+fun FirmwareParsersAndChecksumsCard(
+    isFa: Boolean,
+    isBusy: Boolean,
+    parsedPackageReport: ParsedPackageReport?,
+    onPickFirmwareOrKernelPackage: () -> Unit,
+    onExtractPacEntry: (UnisocPacEntry) -> Unit,
+    checksumReport: FileChecksumReport?,
+    onPickFileForChecksum: () -> Unit,
+    usbDescriptorReport: String,
+    onInspectAttachedUsbDescriptors: () -> Unit,
+    formatBytes: (Long) -> String
+) {
+    val clipboard = LocalClipboardManager.current
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Search,
-                        contentDescription = null,
-                        tint = Color(0xFFC4B5FD),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isFa) {
-                                "تحلیل‌گر پکیج (.ftf / .pac / AnyKernel3) + هش‌سنج + پورت USB"
-                            } else {
-                                "Firmware (.ftf / .pac / AnyKernel3) + Checksums + USB Descriptors"
-                            },
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            color = Color.White
-                        )
-                        Text(
-                            text = if (isFa) {
-                                "خواندن و استخراج پارتیشن‌های Unisoc .pac، تحلیل Sony .ftf/.sin، بررسی کرنل AnyKernel3، محاسبه هم‌زمان MD5/SHA1/SHA256/CRC32 و خواندن Descriptorهای پورت USB / UART."
-                            } else {
-                                "Parse & extract Unisoc .pac, inspect Sony .ftf/.sin & AnyKernel3 zips, compute MD5/SHA-1/SHA-256/CRC32 & dump live USB endpoints."
-                            },
-                            fontSize = 10.sp,
-                            color = Color(0xFF94A3B8),
-                            lineHeight = 14.sp
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Button(
-                        onClick = onPickFirmwareOrKernelPackage,
-                        enabled = !isBusy,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED)),
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isFa) "تحلیل .ftf / .pac / .zip" else "Inspect .ftf/.pac/.zip", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = onPickFileForChecksum,
-                        enabled = !isBusy,
-                        modifier = Modifier.weight(0.9f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isFa) "تست هش MD5/SHA" else "Hash Checker", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onInspectAttachedUsbDescriptors,
-                    enabled = !isBusy,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.Usb, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
+                Icon(
+                    Icons.Default.Search,
+                    contentDescription = null,
+                    tint = Color(0xFFC4B5FD),
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isFa) "بازرسی کامل سخت‌افزار USB / UART متصل (VID/PID & Endpoints)" else "Inspect Attached USB / UART Descriptors",
-                        fontSize = 11.sp
+                        text = if (isFa) {
+                            "تحلیل‌گر پکیج (.ftf / .pac / AnyKernel3) + هش‌سنج + پورت USB"
+                        } else {
+                            "Firmware (.ftf / .pac / AnyKernel3) + Checksums + USB Descriptors"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = Color.White
+                    )
+                    Text(
+                        text = if (isFa) {
+                            "خواندن و استخراج پارتیشن‌های Unisoc .pac، تحلیل Sony .ftf/.sin، بررسی کرنل AnyKernel3، محاسبه هم‌زمان MD5/SHA1/SHA256/CRC32 و خواندن Descriptorهای پورت USB / UART."
+                        } else {
+                            "Parse & extract Unisoc .pac, inspect Sony .ftf/.sin & AnyKernel3 zips, compute MD5/SHA-1/SHA-256/CRC32 & dump live USB endpoints."
+                        },
+                        fontSize = 10.sp,
+                        color = Color(0xFF94A3B8),
+                        lineHeight = 14.sp
                     )
                 }
+            }
 
-                val report = parsedPackageReport
-                if (report != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF020617), RoundedCornerShape(10.dp))
-                            .border(1.dp, Color(0xFF6D28D9).copy(alpha = 0.5f), RoundedCornerShape(10.dp))
-                            .padding(10.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(report.title, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFFDDD6FE))
-                            Text(report.summary, fontSize = 10.sp, color = Color(0xFFA5B4FC))
-                            report.details.forEach { line ->
-                                Text(
-                                    text = "• $line",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    color = Color(0xFFE2E8F0)
-                                )
-                            }
-                            if (report.pacEntries.isNotEmpty()) {
-                                HorizontalDivider(color = Color(0xFF334155), modifier = Modifier.padding(vertical = 4.dp))
-                                Text(
-                                    text = if (isFa) "فایل‌های داخل .pac (برای استخراج روی دانلود بزنید):" else "Unisoc PAC Partitions (tap Extract):",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFF93C5FD)
-                                )
-                                report.pacEntries.filter { it.fileSize > 0L }.take(24).forEach { pacItem ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = onPickFirmwareOrKernelPackage,
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED)),
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (isFa) "تحلیل .ftf / .pac / .zip" else "Inspect .ftf/.pac/.zip", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onPickFileForChecksum,
+                    enabled = !isBusy,
+                    modifier = Modifier.weight(0.9f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (isFa) "تست هش MD5/SHA" else "Hash Checker", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            OutlinedButton(
+                onClick = onInspectAttachedUsbDescriptors,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Usb, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (isFa) "بازرسی کامل سخت‌افزار USB / UART متصل (VID/PID & Endpoints)" else "Inspect Attached USB / UART Descriptors",
+                    fontSize = 11.sp
+                )
+            }
+
+            val report = parsedPackageReport
+            if (report != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF020617), RoundedCornerShape(10.dp))
+                        .border(1.dp, Color(0xFF6D28D9).copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(report.title, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFFDDD6FE))
+                        Text(report.summary, fontSize = 10.sp, color = Color(0xFFA5B4FC))
+                        report.details.forEach { line ->
+                            Text(
+                                text = "• $line",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = Color(0xFFE2E8F0)
+                            )
+                        }
+                        if (report.pacEntries.isNotEmpty()) {
+                            HorizontalDivider(color = Color(0xFF334155), modifier = Modifier.padding(vertical = 4.dp))
+                            Text(
+                                text = if (isFa) "فایل‌های داخل .pac (برای استخراج روی دانلود بزنید):" else "Unisoc PAC Partitions (tap Extract):",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF93C5FD)
+                            )
+                            report.pacEntries.filter { it.fileSize > 0L }.take(24).forEach { pacItem ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${pacItem.fileId} (${pacItem.fileName})",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = formatBytes(pacItem.fileSize),
+                                            fontSize = 9.sp,
+                                            color = Color(0xFF94A3B8)
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onExtractPacEntry(pacItem) },
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(28.dp)
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "${pacItem.fileId} (${pacItem.fileName})",
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 10.sp,
-                                                color = Color.White,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = formatBytes(pacItem.fileSize),
-                                                fontSize = 9.sp,
-                                                color = Color(0xFF94A3B8)
-                                            )
-                                        }
-                                        OutlinedButton(
-                                            onClick = { onExtractPacEntry(pacItem) },
-                                            enabled = !isBusy,
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                            modifier = Modifier.height(28.dp)
-                                        ) {
-                                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(12.dp))
-                                            Spacer(modifier = Modifier.width(3.dp))
-                                            Text(if (isFa) "استخراج" else "Extract", fontSize = 10.sp)
-                                        }
+                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(12.dp))
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(if (isFa) "استخراج" else "Extract", fontSize = 10.sp)
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
 
-                val chk = checksumReport
-                if (chk != null) {
+            val chk = checksumReport
+            if (chk != null) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -661,8 +674,10 @@ fun OtgMonitorAndParsersSection(
                         }
                     }
                 }
+            }
 
-                if (usbDescriptorReport.isNotBlank()) {
+            if (usbDescriptorReport.isNotBlank()) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -677,50 +692,6 @@ fun OtgMonitorAndParsersSection(
                             color = Color(0xFFFDE68A),
                             lineHeight = 13.sp
                         )
-                    }
-                }
-            }
-        }
-
-        // Card 4: Integrated Mobile-to-Mobile + External Flasher Ecosystem Capabilities
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, Color(0xFF334155), RoundedCornerShape(16.dp))
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = if (isFa) {
-                        "قابلیت‌های تلفیق‌شده از ابزارهای موبایل‌به‌موبایل و پروژه‌های تخصصی خارج فهرست"
-                    } else {
-                        "Integrated Capabilities from Mobile-to-Mobile & External Flasher Tools"
-                    },
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    color = Color.White
-                )
-                ecosystemList.forEach { item ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF0B1120), RoundedCornerShape(8.dp))
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(item.name, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = Color(0xFF60A5FA))
-                            Text(item.originGroup, fontSize = 9.sp, color = Color(0xFF94A3B8))
-                        }
-                        Text(item.integratedFeature, fontSize = 10.sp, color = Color(0xFFCBD5E1), lineHeight = 14.sp)
                     }
                 }
             }
